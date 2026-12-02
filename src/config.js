@@ -7,11 +7,12 @@
 // R$ 5,00 no "confira seu pedido" e R$ 10,00 no pedido confirmado.
 
 // ─── TAXA DE ENTREGA ──────────────────────────────────────────────────────────
-// A taxa NÃO é fixa: cada endereço custa o que custa, e é calculada na mão numa
-// plataforma externa. Qual plataforma depende da FORMA de pagamento — PIX vai
-// pelo iFood (entregador chega mais rápido), dinheiro/cartão vai por outra.
-// Por isso a forma de pagamento é perguntada ANTES de pedir o cálculo.
+// A taxa NÃO é fixa: é calculada pela distância de carro até o endereço
+// (services/entrega.js). A FORMA de pagamento entra na conta — no dinheiro e no
+// cartão o entregador volta à loja e cobra o retorno — por isso ela é
+// perguntada ANTES do cálculo.
 //
+// Quando o mapa não resolve o endereço, a taxa volta a ser pedida à equipe.
 // Este valor aqui é só a rede de segurança: se ninguém digitar a taxa no painel
 // dentro do tempo limite, o agente assume ele e segue. Deixar o cliente
 // esperando indefinidamente perde a venda; cobrar o padrão, não.

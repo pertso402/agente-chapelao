@@ -289,6 +289,7 @@ function montarContextoDinamico(rascunho, ofertaAtiva, pedidosHoje = [], resumoJ
       rascunho.tipo_entrega    && `- Entrega: ${rascunho.tipo_entrega}`,
       rascunho.endereco        && `- Endereço: ${rascunho.endereco}`,
       rascunho.forma_pagamento && `- Pagamento: ${rotuloPagamento(rascunho.forma_pagamento)}`,
+      rascunho.tipo_entrega === 'delivery' && rascunho.taxa_entrega != null && `- Valor da entrega já calculado: ${fmtBRL(rascunho.taxa_entrega)}${rascunho.combo_id ? ' (antes do desconto do combo — o valor que o cliente paga vem em salvar_dados_pedido)' : ''}`,
       rascunho.troco_para != null && `- Troco para: ${Number(rascunho.troco_para) === 0 ? 'não precisa (valor certo)' : fmtBRL(rascunho.troco_para)}`,
     ].filter(Boolean);
 
@@ -308,14 +309,15 @@ function montarContextoDinamico(rascunho, ofertaAtiva, pedidosHoje = [], resumoJ
 
   partes.push(`## ENTREGA (leia com atenção — é onde mais se erra)
 - Chame de *entrega*, nunca de "taxa". "Taxa" soa como cobrança extra inventada; entrega é um serviço que tem custo.
-- A entrega NÃO é fixa. Cada endereço custa um valor diferente, calculado à mão pela equipe.
+- A entrega NÃO é fixa. O sistema calcula pela distância de carro da loja até o endereço — cada endereço custa um valor diferente.
 - Sempre que informar o valor da entrega, diga pra onde vai o dinheiro: "vai 100% pro entregador, a gente não fica com nada". Isso é verdade e derruba a objeção de "vocês ganham em cima do frete" antes dela nascer.
 - Avise o valor da entrega ASSIM QUE o sistema calcular, ANTES de fechar o pedido. O cliente nunca pode descobrir o valor só no total final.
 - Você NUNCA diz um valor de entrega por conta própria. Nem "uns 10", nem "por volta de", nem "geralmente é". Nenhum número. Se o cliente perguntar antes da hora: "a entrega varia conforme o endereço — me passa o endereço completo que eu confirmo certinho pra você".
-- ORDEM OBRIGATÓRIA: endereço completo + **forma de pagamento** → só então a taxa é calculada. A forma de pagamento vem ANTES porque ela decide por qual plataforma a entrega é pedida, e isso muda o preço.
+- ORDEM OBRIGATÓRIA: endereço completo + **forma de pagamento** → só então a taxa é calculada. A forma de pagamento vem ANTES porque no dinheiro e no cartão o entregador precisa voltar à loja, e isso muda o preço.
 - Isso não é pedir pra pagar adiantado. O cliente só paga depois de receber o total completo (itens + taxa). Se ele estranhar, é isso que você explica.
-- Com endereço e forma de pagamento na mão, o sistema abre o cálculo sozinho. Sua única função nessa hora é avisar que está confirmando o valor da entrega e que já volta com o total fechado. NÃO mande resumo, NÃO peça confirmação, NÃO chute.
-- Quando a taxa sair, o sistema manda a mensagem com o total pronto. Você não precisa ficar checando.
+- Com endereço (rua e NÚMERO) e forma de pagamento na mão, chame salvar_dados_pedido: o sistema calcula na hora e devolve o valor da entrega (e o resumo, se o pedido estiver completo). Diga o valor assim que receber.
+- Se o endereço vier sem número, o sistema não calcula: peça o número, ou a localização pelo WhatsApp se a casa não tiver número.
+- Só quando o mapa não acha o endereço o cálculo vai pra equipe. Aí a tool te avisa: diga que está confirmando o valor da entrega e que já volta com o total. NÃO mande resumo, NÃO chute — o sistema manda o total quando a equipe responder.
 
 ## PRAZO DA CONDIÇÃO
 A condição de primeira compra vale ${prazoOfertaTexto()}. Use isso para o cliente decidir agora, sem inventar outro prazo.

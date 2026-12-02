@@ -1,7 +1,7 @@
 'use strict';
 
 const db = require('../services/supabase');
-const { descreverFaltando, parseItens, montarResumoFinal, avaliarRascunho, calcularSubtotal, normalizar } = require('../utils/pedido');
+const { descreverFaltando, parseItens, montarResumoFinal, avaliarRascunho, calcularSubtotal, calcularTotais, normalizar } = require('../utils/pedido');
 const { PAUSA_ATENDENTE_MS, fmtBRL } = require('../config');
 const { normalizarTipoEntrega, normalizarFormaPagamento } = require('../utils/intencao');
 
@@ -277,10 +277,10 @@ async function executarTool(nome, args, contexto = {}) {
         observacao_pix: 'Ao mandar a chave, diga também o nome do titular e o banco. Cliente que não reconhece o nome na tela do banco desiste de pagar.',
         horario: info.horario || 'Seg a Sáb, 11h às 14h',
         loja_aberta: String(info.loja_aberta) !== 'false',
-        // Não existe taxa fixa nem frete grátis. Cada endereço é calculado à
-        // mão pela equipe, e o valor só existe depois que a forma de pagamento
-        // for conhecida (PIX sai por uma plataforma, dinheiro/cartão por outra).
-        observacao_frete: 'NUNCA diga um valor de entrega por conta própria. A taxa varia por endereço e é calculada pela equipe. Peça o endereço e a forma de pagamento; o sistema cuida do resto e te entrega o valor pronto.',
+        // Não existe taxa fixa nem frete grátis. Cada endereço é calculado
+        // pela distância de carro, e o valor só existe depois que a forma de
+        // pagamento for conhecida (dinheiro/cartão têm retorno do entregador).
+        observacao_frete: 'NUNCA diga um valor de entrega por conta própria. A entrega é calculada pelo sistema pela distância até o endereço. Peça o endereço com número e a forma de pagamento; o sistema calcula na hora e te entrega o valor pronto.',
         pedido_minimo_reais: Number(info.pedido_minimo || 0),
         // Prazo: o agente chamava atendente humano toda vez que perguntavam
         // "quanto tempo demora?", porque essa informação simplesmente não
@@ -411,11 +411,11 @@ async function executarTool(nome, args, contexto = {}) {
         resumo.subtotal_ate_agora_sem_taxa = fmtBRL(calcularSubtotal(itens));
       }
 
-      // ── Taxa de entrega: pedir o cálculo à equipe ───────────────────────
+      // ── Taxa de entrega ─────────────────────────────────────────────────
       // Dispara assim que dá: delivery + endereço + forma de pagamento. A
-      // forma de pagamento é pré-requisito porque decide a plataforma em que
-      // a corrida é pedida (PIX → iFood, dinheiro/cartão → outra), e isso
-      // muda o preço. Pedir antes disso seria calcular a taxa errada.
+      // forma de pagamento é pré-requisito porque no dinheiro e no cartão o
+      // entregador volta à loja, e o retorno entra no preço. O sistema calcula
+      // sozinho pela distância; só se o mapa não resolver a equipe é chamada.
       {
         // A decisão e a abertura são do banco; aqui só se traduz o resultado
         // pra LLM. O ponto é nunca mais dizer "já estamos calculando" quando
@@ -423,12 +423,33 @@ async function executarTool(nome, args, contexto = {}) {
         // que acabou pagando sozinha, sem nunca receber um total.
         const taxa = await db.garantirPedidoDeTaxa({ ...rascunho, telefone });
 
-        if (taxa.estado === 'falta_dado') {
+        if (taxa.estado === 'calculada') {
+          // A taxa acabou de entrar: recalcula a etapa, que pode ter virado
+          // aguardando_confirmacao — aí o bloco do resumo, mais abaixo, já sai
+          // com o total certo nesta mesma resposta.
+          ({ rascunho, avaliacao } = await db.atualizarRascunho(telefone, {}));
+        }
+
+        if (taxa.estado === 'endereco_incompleto') {
+          resumo.TAXA_ENTREGA = 'O endereço está sem número, e a entrega é calculada pela distância até a casa. Peça o número da casa (e o bairro, se ele não disse). Se ele disser que não tem número, peça pra mandar a localização pelo WhatsApp (clipe 📎 → Localização). NÃO invente valor de entrega.';
+        } else if (taxa.estado === 'falta_dado') {
           resumo.TAXA_ENTREGA = `Ainda não dá pra calcular a entrega: falta ${taxa.falta.join(' e ')}. Peça isso agora, numa pergunta só. Não invente valor de entrega.`;
         } else if (taxa.estado === 'aberto' || taxa.estado === 'ja_pedido') {
           resumo.TAXA_ENTREGA = 'A equipe já está calculando a taxa para este endereço. Avise o cliente que você está confirmando o valor da entrega e que já volta com o total fechado — em pouquinho tempo. NÃO chute valor, NÃO mande resumo, NÃO peça confirmação ainda. O sistema manda a mensagem com o total assim que a taxa sair.';
         } else if (taxa.estado === 'falhou') {
           resumo.TAXA_ENTREGA = 'ATENÇÃO: NÃO consegui abrir o cálculo da entrega — ninguém foi avisado no painel. NÃO diga que está calculando e NÃO prometa voltar com o valor, porque não vai. Chame chamar_atendente AGORA, explicando que o cliente está esperando o valor da entrega.';
+        }
+
+        // Valor já existe (calculado agora ou antes): entrega o número pronto.
+        // Com combo, é o que o CLIENTE paga depois do subsídio.
+        if (rascunho.tipo_entrega === 'delivery' && rascunho.taxa_entrega != null) {
+          const t = calcularTotais({
+            itens: rascunho.itens, tipoEntrega: 'delivery', taxaEntrega: rascunho.taxa_entrega, combo: comboAtivo,
+          });
+          resumo.entrega_valor = t.taxaEntrega > 0 ? fmtBRL(t.taxaEntrega) : 'por nossa conta';
+          if (!avaliacao.completo) {
+            resumo.TAXA_ENTREGA = `A entrega pra esse endereço ficou ${t.taxaEntrega > 0 ? fmtBRL(t.taxaEntrega) : 'por nossa conta'}. Se você ainda não disse esse valor ao cliente, diga agora (lembrando que vai 100% pro entregador), junto com a próxima pergunta.`;
+          }
         }
       }
 

@@ -169,8 +169,14 @@ async function teste(nome, fn) {
       'voltou a prometer entrega por nossa conta sem dizer o teto');
     assert.ok(!/frete gr[áa]tis|entrega gr[áa]tis/i.test(proCliente),
       'apareceu "grátis" na mensagem do cardápio');
-    assert.ok(/at[ée] R\$ ?6/.test(proCliente),
-      `o teto do subsídio tem que aparecer junto do combo:\n${proCliente}`);
+    // Desde 23/11 o combo não vai mais no cardápio do cliente ("ninguém
+    // pede"). Ele continua disponível pro AGENTE, com o teto do subsídio,
+    // pra quando o cliente perguntar ou pedir 2+ marmitas.
+    assert.ok(!/Almo[çc]o Resolvido|Almo[çc]o de Dois|Mesa Cheia/i.test(proCliente),
+      `combo voltou pro cardápio que vai pro cliente:\n${proCliente}`);
+    const proAgente = r.slice(proCliente.length);
+    assert.ok(/at[ée] R\$ ?6/.test(proAgente),
+      `o teto do subsídio tem que chegar ao agente junto do combo:\n${proAgente}`);
   });
 
   console.log(`\n${process.exitCode ? '❌ FALHOU' : `✅ ${passou} testes passaram`}\n`);
