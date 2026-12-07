@@ -948,9 +948,26 @@ test("agente original entende confirmação por reação e telefone alternativo 
  const parsed=parseMessage(p,{fullAgent:true});
  assert.equal(parsed.text,"👍");assert.equal(parsed.phone,"554400000000");assert.equal(parsed.jid,"1234567@lid");
 });
-test("secundário continua humano sem compartilhar rascunho do principal",async t=>{
- const s=await fullSetup(t,async()=>{});
- await assert.rejects(()=>s.engine.setAI(USERS.admin,IDS.secondary,true,randomUUID()),e=>e.status===409);
+// 07/12: oferta que sai do chip de disparo é respondida pelo agente no MESMO
+// chip, e o que sai fora da conversa (aviso da entrega, follow-up) também.
+test("chip de disparo com agente ligado responde e avisa pelo próprio chip",async t=>{
+ let chip=null;
+ const s=await fullSetup(t,async msg=>{
+  chip=require("../src/central/legacy-context").current().instance;
+  await require("../src/central/legacy-context").current().respond(msg.telefone,"Oi! Quer pedir agora?");
+ });
+ s.engine.extractLegacy=({data})=>({telefone:"554400000000",texto:data.message?.conversation||"",key:data.key,tipo:"text",pushName:"Cliente teste"});
+ await s.engine.setAI(USERS.admin,IDS.secondary,true,randomUUID());
+ const c=await ingest(s,IDS.secondary);await due(s);
+ await s.engine.runAI(await s.engine.lease());
+ assert.equal(chip?.id,IDS.secondary);
+ const out=(await s.pool.query("select instance_id from cw_messages where conversation_id=$1 and direction='out' and author='ai'",[c.id])).rows;
+ assert.deepEqual(out.map(r=>r.instance_id),[IDS.secondary]);
+ const full=require("../src/central/full-agent");
+ const stop=full.configure(s.engine);t.after(stop);
+ assert.equal(await full.backgroundReply(c.phone,"Entrega: R$ 8,75",{requestId:"chip",etapa:"taxa"}),true);
+ const aviso=(await s.pool.query("select instance_id from cw_messages where direction='out' and text=$1",["Entrega: R$ 8,75"])).rows;
+ assert.deepEqual(aviso.map(r=>r.instance_id),[IDS.secondary]);
 });
 
 test("worker pode rodar junto ao servidor e encerrar sem fechar o pool compartilhado",async()=>{
@@ -1113,4 +1130,45 @@ test("lista de conversas mostra as mais recentes no topo, com prévia da última
   items = await list();
   assert.deepEqual(items.map((c) => c.last_text), ["voltei", "terceira", "segunda"]);
   assert.equal(items[0].last_direction, "in");
+});
+
+test("chip novo cadastrado no banco entra na central e tem o webhook apontado",async t=>{
+ const s=await setup();t.after(()=>s.pool.end());
+ const {carregarChips,configurarWebhook,segredoDoChip}=require("../src/central/chips");
+ const novo=randomUUID();
+ await s.pool.query("insert into cw_instances(id,restaurant_id,provider_name,label,ai_enabled,connection_state) values($1,$2,'chip-3','Chip 3',true,'open')",[novo,IDS.restaurant]);
+ assert.deepEqual(await carregarChips(s.pool,s.config,{}),[],"sem chave global nada muda");
+ const antes=s.config.instances.length;
+ const env={EVOLUTION_GLOBAL_KEY:"chave-mestra"};
+ const novos=await carregarChips(s.pool,s.config,env);
+ assert.deepEqual(novos.map(c=>c.name),["chip-3"]);
+ assert.equal(s.config.instances.length,antes+1);
+ assert.deepEqual(await carregarChips(s.pool,s.config,env),[],"não duplica no recarregamento");
+ assert.equal(novos[0].webhookSecret,segredoDoChip("chave-mestra",novo));
+ const chamadas=[];
+ const transport=async(url,opt={})=>{chamadas.push({url,opt});return {ok:true,status:200,json:async()=>({enabled:false})};};
+ const r=await configurarWebhook(s.config,novos[0],transport);
+ assert.equal(r.ok,true);
+ const set=chamadas.find(c=>c.url.includes("/webhook/set/chip-3"));
+ const corpo=JSON.parse(set.opt.body).webhook;
+ assert.ok(corpo.url.endsWith("/api/webhooks/evolution/"+novo));
+ assert.equal(corpo.headers["X-Webhook-Secret"],segredoDoChip("chave-mestra",novo));
+});
+
+test("oferta da campanha saindo pelo chip não pausa a IA da conversa",async t=>{
+ const s=await fullSetup(t,async()=>{});
+ await s.engine.setAI(USERS.admin,IDS.secondary,true,randomUUID());
+ await s.pool.query("create table if not exists public.ofertas_enviadas(whatsapp_message_id text)");
+ await s.pool.query("create table if not exists public.clientes(telefone text, disparo_iniciado_em timestamptz)");
+ const c=await ingest(s,IDS.secondary);
+ assert.equal(c.state,"ai");
+ // Recompra marcou o cliente antes de enviar; o id ainda não foi gravado.
+ await s.pool.query("insert into public.clientes values($1, now())",[c.phone]);
+ await ingest(s,IDS.secondary,payload("oferta-campanha","Quer almoçar de graça hoje?",true).data);
+ assert.equal((await s.engine.context(s.pool,c.id)).state,"ai");
+ assert.equal((await s.pool.query("select id from cw_handoffs where conversation_id=$1",[c.id])).rows.length,0);
+ // Já a equipe respondendo pelo celular continua pausando.
+ await s.pool.query("update public.clientes set disparo_iniciado_em=now()-interval '1 hour'");
+ await ingest(s,IDS.secondary,payload("equipe","Oi, aqui é a Ana",true).data);
+ assert.equal((await s.engine.context(s.pool,c.id)).state,"waiting_human");
 });

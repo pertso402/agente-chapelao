@@ -65,7 +65,7 @@ async function run(engine, job) {
       return;
     }
     const data=job.payload.providerMessage;
-    if(c.instance_id!==IDS.primary||!c.phone||!/^[0-9]{10,15}$/.test(c.phone)||!data?.key?.id){
+    if(!c.phone||!/^[0-9]{10,15}$/.test(c.phone)||!data?.key?.id){
       await transaction(q,()=>engine.handoff(q,c,"missing_knowledge","Não foi possível confirmar o telefone ou o evento de entrada para o agente original."));
       return;
     }
@@ -104,8 +104,12 @@ async function run(engine, job) {
         })),
       ].sort((a,b)=>(a.ts||0)-(b.ts||0));
       const current=(await q.query("select id from cw_messages where conversation_id=$1 and provider_id=$2 and direction='in'",[c.id,data.key.id])).rows[0];
+      // Chip por onde a mensagem chegou: áudio, comprovante e "digitando..."
+      // usam ele (services/evolution.js), não o principal.
+      const chip=engine.config.instances.find(i=>i.id===c.instance_id);
       scope={
         history,currentMessageId:current?.id,handoffReason:null,
+        instance:chip?{id:chip.id,name:chip.name,key:chip.key}:null,
         async respond(phone,text){
           assert(phone===c.phone,403,"O agente não pode escolher outro destinatário.");
           texts.push(String(text));
@@ -155,17 +159,33 @@ async function run(engine, job) {
     });
   });
 }
+// Mensagem que sai fora de uma conversa (aviso da entrega, follow-up,
+// confirmação do PIX) vai pelo chip em que o cliente ESTÁ falando — a conversa
+// mais recente dele, em qualquer chip. Antes era sempre o principal, e quem
+// respondia uma oferta no chip de disparo recebia o resto por outro número.
 async function lookup(engine,phone){
-  return (await engine.pool.query("select c.*,i.ai_enabled,i.config_epoch from cw_conversations c join cw_instances i on i.id=c.instance_id where c.instance_id=$1 and c.phone=$2 order by c.updated_at desc,c.id desc limit 1",[IDS.primary,String(phone).replace(/\D/g,"")])).rows[0];
+  const ids=engine.config.instances.map(i=>i.id);
+  return (await engine.pool.query("select c.*,i.ai_enabled,i.config_epoch from cw_conversations c join cw_instances i on i.id=c.instance_id where c.instance_id=any($1::uuid[]) and c.phone=$2 order by c.updated_at desc,c.id desc limit 1",[ids,String(phone).replace(/\D/g,"")])).rows[0];
+}
+// Sem conversa ainda: o chip fixo do cliente (clientes.chip_instancia_id, o
+// mesmo das ofertas), e só na falta dele o principal.
+async function chipDoTelefone(engine,digits){
+  const r=(await engine.pool.query("select chip_instancia_id from clientes where regexp_replace(telefone,'\\D','','g')=$1 and chip_instancia_id is not null limit 1",[digits])).rows[0];
+  const id=r?.chip_instancia_id;
+  return id&&engine.config.instances.some(i=>i.id===id)?id:IDS.primary;
+}
+async function chipDoTelefoneSeguro(engine,digits){
+  try{return await chipDoTelefone(engine,digits);}catch{return IDS.primary;}
 }
 async function ensureBackground(engine,phone){
   const digits=String(phone).replace(/\D/g,"");
   if(!/^[0-9]{10,15}$/.test(digits))return null;
   const existing=await lookup(engine,digits);if(existing)return existing;
-  return withLocks(engine.pool,IDS.primary,digits+"@s.whatsapp.net",q=>transaction(q,async()=>{
-    const instance=(await q.query("select * from cw_instances where id=$1",[IDS.primary])).rows[0];
+  const instanceId=await chipDoTelefoneSeguro(engine,digits);
+  return withLocks(engine.pool,instanceId,digits+"@s.whatsapp.net",q=>transaction(q,async()=>{
+    const instance=(await q.query("select * from cw_instances where id=$1",[instanceId])).rows[0];
     if(!instance?.ai_enabled)return null;
-    const c=(await q.query("insert into cw_conversations(restaurant_id,instance_id,chat_jid,phone,state) values($1,$2,$3,$4,'ai') on conflict(instance_id,chat_jid) do update set phone=excluded.phone returning *",[engine.config.restaurantId,IDS.primary,digits+"@s.whatsapp.net",digits])).rows[0];
+    const c=(await q.query("insert into cw_conversations(restaurant_id,instance_id,chat_jid,phone,state) values($1,$2,$3,$4,'ai') on conflict(instance_id,chat_jid) do update set phone=excluded.phone returning *",[engine.config.restaurantId,instanceId,digits+"@s.whatsapp.net",digits])).rows[0];
     return c;
   }));
 }
@@ -203,7 +223,7 @@ async function backgroundHandoff(phone,reason){
   }));
 }
 async function recordAccepted(c,message){
-  if(c.instance_id!==IDS.primary||!c.phone)return;
+  if(!c.phone)return;
   const legacy=require("../services/supabase");
   await legacy.salvarMensagem(c.phone,"assistant",(message.author==="human"?"[Equipe humana] ":"")+message.text,{centralMessageId:message.id});
   if(message.author==="human")await legacy.stamparRascunho(c.phone,{ultima_msg_role:"human",followup_enviado:true});

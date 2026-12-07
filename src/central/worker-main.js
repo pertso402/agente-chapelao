@@ -12,6 +12,9 @@ function startWorker(options={}){
  const config=options.config||configuration();
  const engine=options.engine||new Engine({pool,config,evolution:createEvolution(config),decide});
  const stopOriginal=config.fullAgent?require("./full-agent").configure(engine):null;
+ // Rodando sozinho (sem o servidor), o worker carrega os chips do banco por
+ // conta própria; junto do servidor, quem carrega é o servidor (mesmo config).
+ const stopChips=options.config?()=>{}:require("./chips").manterChipsAtualizados(pool,config);
  let stopped=false,refreshing=false;
  const refresh=async()=>{
   if(refreshing)return;
@@ -27,7 +30,7 @@ function startWorker(options={}){
    catch{console.error('{"event":"worker.tick_failed"}');await new Promise(r=>setTimeout(r,2000));}
   }
  };
- function stop(){stopped=true;clearInterval(timer);}
+ function stop(){stopped=true;clearInterval(timer);stopChips();}
  const done=(async()=>{
   try{await refresh();await Promise.all([loop(),loop()]);}
   finally{stop();if(stopOriginal)await stopOriginal();if(ownedPool)await pool.end();}

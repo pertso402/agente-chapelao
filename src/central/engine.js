@@ -100,7 +100,7 @@ class Engine {
       c.state !== "waiting_human" ||
       !c.ai_enabled ||
       !this.config.fullAgent ||
-      c.instance_id !== require("./config").IDS.primary
+      !this.config.instances.some((i) => i.id === c.instance_id)
     )
       return c;
     const minutes = this.config.pauseMinutes || 10;
@@ -325,7 +325,6 @@ class Engine {
     );
   }
   async setAI(user, id, enabled, key) {
-    assert(!(this.config.fullAgent && enabled && id !== require("./config").IDS.primary), 409, "O secundário permanece em atendimento humano para preservar os pedidos do principal separados.");
     assert(typeof enabled === "boolean", 400, "Informe enabled booleano.");
     assert(
       this.config.instances.some((i) => i.id === id),
@@ -473,6 +472,25 @@ class Engine {
       true,
     );
   }
+  // Disparo da campanha de recompra? A recompra marca o cliente logo antes de
+  // enviar (clientes.disparo_iniciado_em) e depois grava o id da mensagem em
+  // ofertas_enviadas. O webhook pode chegar antes da gravação, por isso as duas
+  // checagens. Em savepoint: num banco sem essas tabelas (testes) a consulta
+  // falha sem derrubar a transação do recebimento.
+  async isCampaignOutbound(q, c, msg) {
+    await q.query("savepoint campanha_check");
+    try {
+      const { rows } = await q.query(
+        "select 1 from public.ofertas_enviadas where whatsapp_message_id=$1 union all select 1 from public.clientes where regexp_replace(telefone,'\\D','','g')=$2 and disparo_iniciado_em>now()-interval '5 minutes' limit 1",
+        [msg.providerId || "", c.phone || ""],
+      );
+      await q.query("release savepoint campanha_check");
+      return rows.length > 0;
+    } catch {
+      await q.query("rollback to savepoint campanha_check");
+      return false;
+    }
+  }
   async receive(instanceId, body) {
     const i = this.config.instances.find((i) => i.id === instanceId);
     assert(
@@ -519,7 +537,9 @@ class Engine {
         422,
         "Evento de saída inválido.",
       );
-    const msg = parseMessage(event.data, { fullAgent: this.config.fullAgent && instanceId === require("./config").IDS.primary });
+    // Desde 07/12 o agente completo atende em TODOS os chips cadastrados: oferta
+    // que sai do chip de disparo tem que ser respondida no mesmo número.
+    const msg = parseMessage(event.data, { fullAgent: this.config.fullAgent });
     if (!msg) return { discarded: true };
     return withLocks(this.pool, instanceId, msg.jid, (q) =>
       transaction(q, async () => {
@@ -593,6 +613,12 @@ class Engine {
             await this.audit(q, c, null, "external_outbound_while_closed");
             return; // Disparos de oferta não representam um pedido de ajuda do cliente.
           }
+          if (await this.isCampaignOutbound(q, c, msg)) {
+            // Oferta da recompra saindo pelo chip: não é a equipe conversando,
+            // então a IA continua ligada pra responder quando o cliente reagir.
+            await this.audit(q, c, null, "campaign_outbound");
+            return;
+          }
           if (ORDER_NOTICE.test(msg.text || "")) {
             // Aviso automático do painel ("seu pedido #283 está pronto"): sai
             // pelo mesmo número, mas não é a equipe conversando com o cliente.
@@ -619,7 +645,7 @@ class Engine {
           ],
         );
         c = await this.expirePause(q, await this.context(q, c.id));
-        const originalSupportsMedia = this.config.fullAgent && instanceId === require("./config").IDS.primary && ["image", "audio", "document"].includes(msg.kind);
+        const originalSupportsMedia = this.config.fullAgent && ["image", "audio", "document"].includes(msg.kind);
         if (msg.kind !== "text" && c.state === "ai" && !originalSupportsMedia)
           await this.handoff(
             q,

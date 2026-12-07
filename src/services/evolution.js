@@ -2,11 +2,23 @@
 
 const axios = require('axios');
 
+const legacyContext = require('../central/legacy-context');
+
+// Chip da conversa em andamento (07/12). Na central, cada mensagem é
+// processada dentro de um escopo que sabe por qual chip ela chegou — baixar o
+// áudio, ler o comprovante e mostrar "digitando..." têm que usar ESSE chip.
+// Pelo principal, a Evolution não acha a mensagem de outro número, e o
+// "digitando" apareceria vindo do número errado.
+function chipAtual() {
+  return legacyContext.current()?.instance || null;
+}
+
 function cliente() {
+  const chip = chipAtual();
   return axios.create({
     baseURL: process.env.EVOLUTION_URL,
     headers: {
-      apikey: process.env.EVOLUTION_KEY,
+      apikey: chip?.key || process.env.EVOLUTION_KEY,
       'Content-Type': 'application/json',
     },
     timeout: 15000,
@@ -16,7 +28,7 @@ function cliente() {
 // O nome da instância entra direto no CAMINHO da URL (/message/sendText/<nome>),
 // então precisa ser escapado: a instância em uso chama-se "Chapela - atendimento"
 // e um espaço cru no path quebra a requisição.
-const INSTANCE = () => encodeURIComponent(process.env.EVOLUTION_INSTANCE || '');
+const INSTANCE = () => encodeURIComponent(chipAtual()?.name || process.env.EVOLUTION_INSTANCE || '');
 
 // ─── DETECÇÃO DE ECO DO PRÓPRIO BOT ───────────────────────────────────────────
 // Mensagens fromMe:true chegam tanto quando é o BOT ecoando a própria resposta
@@ -215,6 +227,9 @@ async function enviarMidia(telefone, url, { tipo = 'video', legenda = '' } = {})
 }
 
 async function enviarDigitando(telefone, duracaoMs = 4000) {
+  // Fora de uma conversa (poller), na central, não se sabe o chip do cliente
+  // aqui: melhor sem "digitando" do que "digitando" vindo do número errado.
+  if (!chipAtual() && process.env.CENTRAL_FULL_AGENT === 'true') return;
   try {
     await cliente().post(`/message/sendPresence/${INSTANCE()}`, {
       number: telefone,

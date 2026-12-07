@@ -427,6 +427,8 @@ function start() {
   const pool = createDatabase();
   const config = configuration();
   const { app } = createApp({ pool, config });
+  // Chips cadastrados no banco além dos dois de config.js (ver chips.js).
+  const pararChips = require("./chips").manterChipsAtualizados(pool, config);
   const worker = process.env.CENTRAL_RUN_WORKER === "true" ? require("./worker-main").startWorker({ pool, config }) : null;
   const server = app.listen(process.env.PORT || 3000, () =>
     console.log('{"event":"central.started"}'),
@@ -435,6 +437,7 @@ function start() {
   const stop = () => {
     if (stopping) return;
     stopping = true;
+    pararChips();
     worker?.stop();
     server.close(async () => { if (worker) await worker.done.catch(() => {}); await pool.end(); });
   };
