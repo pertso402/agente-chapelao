@@ -5,6 +5,7 @@ const ws = require('ws');
 const { normalizar, parseItens, avaliarRascunho, calcularSubtotal, calcularTotais } = require('../utils/pedido');
 const { hojeLocal, money } = require('../config');
 const logger = require('../logger');
+const legacyContext = require('../central/legacy-context');
 
 const sb = createClient(
   process.env.SUPA_URL,
@@ -21,6 +22,8 @@ const sb = createClient(
 // itens de ontem pra quem já tinha recebido a marmita. Por isso: busca DESC
 // (as mais recentes) e só depois inverte pra ordem cronológica.
 async function carregarHistorico(telefone, limite = 16) {
+  const scope = legacyContext.current();
+  if (scope) return scope.history.slice(-limite);
   const { data, error } = await sb
     .from('n8n_chat_histories')
     .select('message, created_at')
@@ -40,10 +43,15 @@ async function carregarHistorico(telefone, limite = 16) {
     .filter(m => m && m.role && m.content);
 }
 
-async function salvarMensagem(telefone, role, content) {
+async function salvarMensagem(telefone, role, content, metadata = {}) {
+  const scope = legacyContext.current();
+  if (scope) {
+    await scope.recordHistory(role, content);
+    if (role === 'assistant') return; // The dispatcher records assistant text only after provider acceptance.
+  }
   const { error } = await sb.from('n8n_chat_histories').insert({
     session_id: telefone,
-    message: JSON.stringify({ role, content, ts: Date.now() }),
+    message: JSON.stringify({ role, content, ts: Date.now(), central_message_id: metadata.centralMessageId || scope?.currentMessageId || undefined }),
   });
   if (error) throw new Error(`Supabase/salvarMensagem: ${error.message}`);
 }
@@ -134,12 +142,20 @@ async function atualizarRascunho(telefone, campos) {
     avisos = avisos.concat(avb);
   }
 
+  // Endereço ou pagamento mudou depois da entrega automática: recalcula.
+  Object.assign(merge, camposQueZeramTaxa(atual, campos) || {});
+
   // Estado consolidado (atual + novos campos) para avaliar
   const consolidado = { ...atual, ...merge };
   const avaliacao = avaliarRascunho(consolidado);
 
   // Código decide a etapa — a LLM nunca seta isso
   merge.etapa_atual = avaliacao.etapa;
+
+  // Quando o carrinho mudou pela última vez. É o que permite saber se um
+  // pedido gravado depois (pela equipe no painel) já atendeu este carrinho —
+  // ver carrinhoJaVirouPedido.
+  if (campos.itens !== undefined) merge.itens_atualizados_em = new Date().toISOString();
 
   await salvarRascunho(telefone, merge);
 
@@ -233,6 +249,12 @@ async function reivindicarTravados(travadoMs) {
 // ─── PAUSA DE ATENDIMENTO (atendente humano assumiu) ─────────────────────────
 
 async function verificarPausa(telefone) {
+  const scope = legacyContext.current();
+  if (scope) return Boolean(scope.handoffReason);
+  if (process.env.CENTRAL_FULL_AGENT === 'true') {
+    const paused = await require('../central/full-agent').backgroundPaused(telefone);
+    if (paused !== null) return paused;
+  }
   const tel = String(telefone).replace(/\D/g, '');
   const { data } = await sb
     .from('agente_pausas')
@@ -244,6 +266,11 @@ async function verificarPausa(telefone) {
 }
 
 async function pausarAtendimento(telefone, ms, motivo) {
+  const scope = legacyContext.current();
+  if (scope) { scope.requestHandoff(motivo); return; }
+  if (process.env.CENTRAL_FULL_AGENT === 'true') {
+    await require('../central/full-agent').backgroundHandoff(telefone, motivo);
+  }
   const tel = String(telefone).replace(/\D/g, '');
   const pausadoAte = new Date(Date.now() + ms).toISOString();
   const { error } = await sb
@@ -265,6 +292,10 @@ async function retomarAtendimento(telefone) {
 // reclama de algo que ela não resolve sozinha. Aparece no painel (com som)
 // pro atendente assumir a conversa.
 
+// Alerta sozinho NÃO tira a conversa da IA, como no agente original: o pedido
+// de taxa abre alerta e o agente precisa continuar livre pra entregar o valor
+// quando alguém digitar no painel. Quem tira da IA é pausarAtendimento, que o
+// chamar_atendente sempre chama junto.
 async function criarAlertaAtendimento(telefone, nomeCliente, motivo) {
   const tel = String(telefone).replace(/\D/g, '');
   const { error } = await sb
@@ -427,7 +458,12 @@ async function validarItens(itensInput) {
       const partes = [];
       if (carnesFinal.length) partes.push(`Carnes: ${carnesFinal.join(', ')}`);
       if (acompFinal.length) partes.push(`Acompanhamentos: ${acompFinal.join(', ')}`);
-      if (partes.length) itemValidado.observacao = partes.join(' | ');
+      // A montagem vai junto com o pedido do cliente pra esse item, não no
+      // lugar dele: "costela bem magra, sem gordura" (Gustavo, 24/10) e "bife
+      // bem torradinho" (Guilherme, 20/10) sumiam aqui e a cozinha nunca via.
+      if (partes.length) {
+        itemValidado.observacao = [partes.join(' | '), itemValidado.observacao].filter(Boolean).join(' | ');
+      }
     }
 
     itens.push(itemValidado);
@@ -504,10 +540,11 @@ async function buscarVideoBuffet() {
   return { url: data.video_url, tipo: data.tipo === 'image' ? 'image' : 'video' };
 }
 
-// ─── TAXA DE ENTREGA CALCULADA À MÃO ──────────────────────────────────────────
-// A taxa varia por endereço e é calculada numa plataforma externa (iFood pro
-// PIX, outra pro dinheiro/cartão). O agente pede, alguém digita no painel, o
-// agente avisa o cliente. Sem resposta a tempo, entra o valor padrão.
+// ─── TAXA DE ENTREGA ──────────────────────────────────────────────────────────
+// O sistema calcula pela distância (ver ENTREGA AUTOMÁTICA, mais abaixo).
+// Quando o mapa não resolve, volta o caminho manual: o agente pede, alguém
+// digita no painel, o agente avisa o cliente. Sem resposta a tempo, entra o
+// valor padrão.
 
 // Marca que o pedido está esperando alguém calcular. Atômico: o UPDATE só
 // pega quem ainda NÃO pediu, então duas mensagens do cliente chegando juntas
@@ -552,6 +589,27 @@ async function garantirPedidoDeTaxa(rascunho) {
 
   if (rascunho.taxa_solicitada_em) return { estado: 'ja_pedido' };
 
+  // ── Primeiro o sistema tenta sozinho, pela distância ──────────────────────
+  // Só se ele não conseguir (sem chave do Google, endereço que o mapa não
+  // acha com precisão, longe demais) é que a equipe é chamada, como antes.
+  const auto = await calcularEntregaAutomatica(rascunho);
+  if (auto.ok) {
+    const gravou = await gravarTaxaAutomatica(rascunho.telefone, auto);
+    if (gravou) return { estado: 'calculada', taxa: auto.taxa, detalhe: auto };
+    // Outra mensagem do mesmo cliente gravou primeiro: o valor já está lá.
+    return { estado: 'ja_tem_taxa' };
+  }
+  // Rua sem número: quem resolve é o cliente, não a equipe. Abrir o cálculo
+  // manual aqui só faria alguém da cozinha adivinhar a casa.
+  if (auto.motivo === 'sem_numero' && !/\bs\/?n\b|sem n[uú]mero/i.test(rascunho.endereco)) {
+    return { estado: 'endereco_incompleto' };
+  }
+  if (auto.motivo !== 'desligado') {
+    logger.warn('taxa/automatica-nao-deu', `Entrega vai pra equipe: ${auto.motivo}`, {
+      telefone: rascunho.telefone, motivo: auto.motivo, erro: auto.erro, km: auto.km,
+    });
+  }
+
   try {
     const abriu = await solicitarTaxaEntrega(rascunho.telefone);
     if (!abriu) return { estado: 'ja_pedido' };
@@ -560,10 +618,11 @@ async function garantirPedidoDeTaxa(rascunho) {
     // cálculo fica aberto sem ninguém saber — então não se engole também.
     // A trava de tempo que já existe aplica a taxa padrão e destrava o cliente,
     // em vez de deixá-lo esperando pra sempre.
+    const porque = MOTIVO_MANUAL[auto.motivo] ? ` [${MOTIVO_MANUAL[auto.motivo]}${auto.km ? `: ${auto.km} km` : ''}]` : '';
     await criarAlertaAtendimento(
       rascunho.telefone,
       rascunho.nome_cliente,
-      `TAXA DE ENTREGA: calcular para ${rascunho.endereco} (pagamento: ${rascunho.forma_pagamento}) e digitar o valor no painel.`
+      `TAXA DE ENTREGA: calcular para ${rascunho.endereco} (pagamento: ${rascunho.forma_pagamento}) e digitar o valor no painel.${porque}`
     );
     return { estado: 'aberto' };
   } catch (err) {
@@ -615,6 +674,154 @@ async function buscarTaxasEstouradas(timeoutMs) {
 
   if (error) throw new Error(`Supabase/buscarTaxasEstouradas: ${error.message}`);
   return data || [];
+}
+
+// ─── ENTREGA AUTOMÁTICA (distância de carro) ──────────────────────────────────
+// A conta e as chamadas ao mapa moram em services/entrega.js. Aqui fica o que
+// depende do banco: a regra (ajustável no info_restaurante sem publicar), o
+// ponto da loja e a gravação no rascunho.
+
+const entrega = require('./entrega');
+
+const MOTIVO_MANUAL = {
+  nao_encontrado: 'o mapa não achou o endereço',
+  impreciso: 'o mapa achou só a rua, não a casa',
+  fora_da_cidade: 'endereço fora de Umuarama',
+  longe: 'mais longe que o limite',
+  rota_estranha: 'rota do mapa não bateu, conferir',
+  sem_numero: 'endereço sem número',
+  sem_loja: 'ponto da loja não configurado',
+  erro: 'mapa fora do ar',
+};
+
+// Chaves do info_restaurante que mexem na regra. Ausente = valor de fábrica.
+const CHAVES_REGRA = {
+  entrega_auto: 'ligado',
+  entrega_base: 'base',
+  entrega_km_base: 'kmBase',
+  entrega_por_km: 'porKm',
+  entrega_km_cobranca: 'cobrancaKm',
+  entrega_retorno_fracao: 'retornoFracao',
+  entrega_retorno_pagamentos: 'retornoPagamentos',
+  entrega_chuva: 'chuva',
+  entrega_chuva_extra: 'chuvaExtra',
+  entrega_km_max: 'kmMax',
+  loja_lat: 'lojaLat',
+  loja_lng: 'lojaLng',
+};
+
+let cacheRegra = { valor: null, ts: 0 };
+async function lerRegraEntrega() {
+  if (cacheRegra.valor && Date.now() - cacheRegra.ts < 60_000) return cacheRegra.valor;
+  const { data, error } = await sb.from('info_restaurante').select('chave, valor').in('chave', Object.keys(CHAVES_REGRA));
+  if (error) throw new Error(`Supabase/lerRegraEntrega: ${error.message}`);
+
+  const lido = {};
+  for (const { chave, valor } of data || []) lido[CHAVES_REGRA[chave]] = valor;
+  const num = (v, padrao) => {
+    const n = Number(String(v ?? '').replace(',', '.'));
+    return v != null && v !== '' && Number.isFinite(n) && n >= 0 ? n : padrao;
+  };
+  const P = entrega.REGRA_PADRAO;
+  const regra = {
+    ligado: String(lido.ligado ?? 'true').toLowerCase() !== 'false',
+    base: num(lido.base, P.base),
+    kmBase: num(lido.kmBase, P.kmBase),
+    porKm: num(lido.porKm, P.porKm),
+    cobrancaKm: lido.cobrancaKm === 'km_cheio' ? 'km_cheio' : P.cobrancaKm,
+    retornoFracao: num(lido.retornoFracao, P.retornoFracao),
+    retornoPagamentos: lido.retornoPagamentos != null
+      ? String(lido.retornoPagamentos).toLowerCase().split(/[,;\s]+/).filter(Boolean)
+      : [...P.retornoPagamentos],
+    chuva: ['sim', 'nao', 'auto'].includes(String(lido.chuva).toLowerCase()) ? String(lido.chuva).toLowerCase() : P.chuva,
+    chuvaExtra: num(lido.chuvaExtra, P.chuvaExtra),
+    kmMax: num(lido.kmMax, P.kmMax),
+    loja: lido.lojaLat != null && lido.lojaLng != null && Number.isFinite(Number(lido.lojaLat)) && Number.isFinite(Number(lido.lojaLng))
+      ? { lat: Number(lido.lojaLat), lng: Number(lido.lojaLng) }
+      : null,
+  };
+  cacheRegra = { valor: regra, ts: Date.now() };
+  return regra;
+}
+
+// O ponto da loja é achado uma vez pelo endereço e guardado no banco — dá pra
+// corrigir à mão em loja_lat/loja_lng se o mapa errar a porta.
+async function pontoDaLoja(regra, chave) {
+  if (regra.loja) return regra.loja;
+  const g = await entrega.geocodificar(entrega.LOJA_ENDERECO, { chave });
+  if (!g.ok) return null;
+  const loja = { lat: g.lat, lng: g.lng };
+  await sb.from('info_restaurante').upsert([
+    { chave: 'loja_lat', valor: String(loja.lat) },
+    { chave: 'loja_lng', valor: String(loja.lng) },
+  ], { onConflict: 'chave' });
+  cacheRegra = { valor: null, ts: 0 };
+  return loja;
+}
+
+async function calcularEntregaAutomatica(rascunho) {
+  try {
+    const chave = process.env.GOOGLE_MAPS_API_KEY;
+    if (!chave) return { ok: false, motivo: 'desligado' };
+    const regra = await lerRegraEntrega();
+    if (!regra.ligado) return { ok: false, motivo: 'desligado' };
+    const loja = await pontoDaLoja(regra, chave);
+    return await entrega.calcularEntrega({
+      endereco: rascunho.endereco,
+      formaPagamento: rascunho.forma_pagamento,
+      regra, loja, chave,
+    });
+  } catch (err) {
+    return { ok: false, motivo: 'erro', erro: err.message };
+  }
+}
+
+// Grava a taxa já como AVISADA: quem conta o valor pro cliente é a própria
+// conversa (salvar_dados_pedido devolve o número e o resumo na mesma hora).
+// Se o poller também avisasse, o cliente receberia o total duas vezes.
+async function gravarTaxaAutomatica(telefone, auto) {
+  const agora = new Date().toISOString();
+  const { data, error } = await sb
+    .from('pedido_rascunho')
+    .update({
+      taxa_entrega: money(auto.taxa),
+      taxa_status: 'automatica',
+      taxa_solicitada_em: agora,
+      taxa_avisada_em: agora,
+    })
+    .eq('telefone', telefone)
+    .is('taxa_entrega', null)
+    .select('telefone');
+  if (error) throw new Error(`Supabase/gravarTaxaAutomatica: ${error.message}`);
+
+  // Registro pra conferir depois se o valor bateu com o do entregador. Vai
+  // direto pro agent_logs porque o logger só guarda aviso e erro.
+  sb.from('agent_logs').insert({
+    nivel: 'info',
+    etapa: 'taxa/automatica',
+    telefone,
+    mensagem: `Entrega ${auto.km} km = R$ ${auto.taxa}`,
+    dados: {
+      km: auto.km, corrida: auto.corrida, retorno: auto.retorno, chuva: auto.chuva,
+      total: auto.taxa, endereco_mapa: auto.formatado, ponto: auto.origemPonto,
+    },
+  }).then(() => {}, () => {});
+
+  return (data || []).length > 0;
+}
+
+// Mudou o endereço ou a forma de pagamento depois de a taxa automática sair:
+// o valor velho não vale mais (outro km, ou o retorno entrou/saiu). Só a
+// automática é zerada — refazer custa um segundo. A digitada pela equipe
+// continua como sempre foi: zerar faria a cozinha calcular de novo só porque
+// o cliente reescreveu o endereço com uma vírgula a mais.
+const chaveEndereco = (t) => normalizar(t).replace(/[^a-z0-9]/g, '');
+function camposQueZeramTaxa(atual, campos) {
+  if (atual?.taxa_status !== 'automatica') return null;
+  const mudouEndereco = campos.endereco !== undefined && chaveEndereco(campos.endereco) !== chaveEndereco(atual.endereco);
+  const mudouPagamento = campos.forma_pagamento !== undefined && campos.forma_pagamento !== atual.forma_pagamento;
+  if (!mudouEndereco && !mudouPagamento) return null;
+  return { taxa_entrega: null, taxa_status: null, taxa_solicitada_em: null, taxa_avisada_em: null };
 }
 
 // Valor de segurança, ajustável pelo painel sem publicar código.
@@ -1061,6 +1268,42 @@ async function buscarPedidoPendente(telefone) {
   return pedidos[0];
 }
 
+// Pedidos de HOJE do cliente, do mais novo pro mais antigo. Alimentam o
+// pós-venda ("já saiu?", "deu certo?") — sem isso o agente não sabia que o
+// pedido existia e ou chamava atendente, ou reenviava o resumo do carrinho.
+async function pedidosDeHoje(telefone) {
+  const tel = String(telefone).replace(/\D/g, '');
+  const { data: cli } = await sb.from('clientes').select('id').eq('telefone', tel).maybeSingle();
+  if (!cli?.id) return [];
+  const { data, error } = await sb
+    .from('pedidos')
+    .select('numero_pedido, status, tipo_entrega, total, created_at')
+    .eq('cliente_id', cli.id)
+    .gte('created_at', `${hojeLocal()}T00:00:00-03:00`)
+    .neq('status', 'cancelado')
+    .order('created_at', { ascending: false })
+    .limit(5);
+  if (error) throw new Error(`Supabase/pedidosDeHoje: ${error.message}`);
+  return data || [];
+}
+
+// Nome pra comanda sem perguntar: o do último pedido, ou o do WhatsApp quando
+// ele parece um nome de gente. "Me passa seu nome completo?" era a pergunta a
+// mais em quase todo pedido, e às vezes repetida ("confirma seu nome completo").
+const NOMES_INVALIDOS = new Set(['cliente', 'voce', 'você', 'eu']);
+function nomeUtil(nome) {
+  const limpo = String(nome || '').replace(/[^\p{L}\p{M}\s'.-]/gu, ' ').replace(/\s+/g, ' ').trim();
+  if (limpo.replace(/[^\p{L}]/gu, '').length < 2) return null;
+  if (NOMES_INVALIDOS.has(limpo.toLowerCase())) return null;
+  return limpo.slice(0, 60);
+}
+async function nomeConhecido(telefone, pushName) {
+  const tel = String(telefone).replace(/\D/g, '');
+  const { data: cli } = await sb.from('clientes').select('nome, total_pedidos').eq('telefone', tel).maybeSingle();
+  if (cli?.total_pedidos > 0 && nomeUtil(cli.nome)) return nomeUtil(cli.nome);
+  return nomeUtil(pushName);
+}
+
 async function atualizarStatusPedido(telefone, novoStatus) {
   const pedido = await buscarPedidoPendente(telefone);
 
@@ -1078,10 +1321,12 @@ module.exports = {
   buscarCombos, buscarComboPorId, freteCliente,
   buscarVideoBuffet, precificarPedido,
   solicitarTaxaEntrega, garantirPedidoDeTaxa, definirTaxaEntrega, reivindicarAvisosDeTaxa,
+  calcularEntregaAutomatica, lerRegraEntrega, camposQueZeramTaxa,
   buscarTaxasEstouradas, buscarTaxaPadrao,
   buscarLojaAberta, definirLojaAberta, lerMarcador, gravarMarcador,
   garantirCliente, garantirBrindeDeAnuncio, marcarInteresse, buscarOuCriarCliente, criarPedidoCompleto,
   atualizarStatusPedido, buscarPedidoPendente,
+  pedidosDeHoje, nomeConhecido, nomeUtil,
   buscarCupomAtivoPorTelefone, darBaixaCupom,
   verificarPausa, pausarAtendimento, retomarAtendimento, reivindicarFollowups, reivindicarTravados,
   criarAlertaAtendimento,
