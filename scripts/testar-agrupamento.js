@@ -13,6 +13,7 @@ process.env.SUPA_URL = 'https://falso.supabase.co';
 process.env.SUPA_SERVICE_KEY = 'falso';
 process.env.OPENAI_API_KEY = 'sk-falso';
 process.env.AGRUPAR_MSG_SEG = '0.05'; // 50ms, pro teste não demorar
+process.env.SAUDACAO_CARDAPIO = 'false'; // aqui se mede o agrupamento no atendimento por conversa
 
 const assert = require('assert');
 

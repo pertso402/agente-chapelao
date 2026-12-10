@@ -1271,14 +1271,19 @@ async function buscarPedidoPendente(telefone) {
 // Pedidos de HOJE do cliente, do mais novo pro mais antigo. Alimentam o
 // pós-venda ("já saiu?", "deu certo?") — sem isso o agente não sabia que o
 // pedido existia e ou chamava atendente, ou reenviava o resumo do carrinho.
-async function pedidosDeHoje(telefone) {
+function variantesTelefone(telefone) {
   const tel = String(telefone).replace(/\D/g, '');
-  const { data: cli } = await sb.from('clientes').select('id').eq('telefone', tel).maybeSingle();
-  if (!cli?.id) return [];
+  const m = tel.match(/^55(\d{2})9?(\d{8})$/);
+  return m ? [`55${m[1]}${m[2]}`, `55${m[1]}9${m[2]}`] : [tel];
+}
+
+async function pedidosDeHoje(telefone) {
+  const { data: clis } = await sb.from('clientes').select('id').in('telefone', variantesTelefone(telefone));
+  if (!clis?.length) return [];
   const { data, error } = await sb
     .from('pedidos')
     .select('numero_pedido, status, tipo_entrega, total, created_at')
-    .eq('cliente_id', cli.id)
+    .in('cliente_id', clis.map(c => c.id))
     .gte('created_at', `${hojeLocal()}T00:00:00-03:00`)
     .neq('status', 'cancelado')
     .order('created_at', { ascending: false })

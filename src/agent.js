@@ -13,6 +13,7 @@ const {
   prazoOfertaTexto, TEXTO_HORARIO, fmtBRL,
 } = require('./config');
 const logger = require('./logger');
+const { notaDoCardapio } = require('./cardapio');
 
 function getClient() {
   return new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
@@ -277,8 +278,10 @@ Não invente promessas de prazo, entrega ou disponibilidade que nenhuma tool te 
 // Estado do pedido + regras que mudam por conversa. Vai como uma segunda
 // mensagem de sistema, logo antes da fala do cliente.
 
-function montarContextoDinamico(rascunho, ofertaAtiva, pedidosHoje = [], resumoJaEnviado = false) {
+function montarContextoDinamico(rascunho, ofertaAtiva, pedidosHoje = [], resumoJaEnviado = false, linkDoCardapio = null) {
   const partes = [];
+
+  if (linkDoCardapio) partes.push(notaDoCardapio(linkDoCardapio));
 
   if (rascunho) {
     const av = avaliarRascunho(rascunho);
@@ -651,7 +654,7 @@ function erroDePromptRecusado(err) {
 
 async function rodarAgente(mensagemUsuario, historico, rascunho, requestId, telefone, ofertaAtiva, extra = {}) {
   const client = getClient();
-  const { pushName, pedidosHoje = [] } = extra;
+  const { pushName, pedidosHoje = [], linkDoCardapio = null } = extra;
 
   // A API exige que a conversa comece com system/user. Histórico que comece
   // com assistant (oferta enviada pelo agente de recompra antes de qualquer
@@ -665,7 +668,7 @@ async function rodarAgente(mensagemUsuario, historico, rascunho, requestId, tele
 
   const montarMensagens = () => [
     { role: 'system', content: SYSTEM_ESTATICO },
-    { role: 'system', content: montarContextoDinamico(rascunho, ofertaAtiva, pedidosHoje, resumoJaEnviado) },
+    { role: 'system', content: montarContextoDinamico(rascunho, ofertaAtiva, pedidosHoje, resumoJaEnviado, linkDoCardapio) },
     ...anteriores,
     { role: 'user', content: mensagemUsuario },
   ];

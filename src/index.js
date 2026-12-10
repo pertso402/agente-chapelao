@@ -5,6 +5,7 @@ require('dotenv').config();
 const express = require('express');
 const { randomUUID: uuid } = require('node:crypto');
 const logger = require('./logger');
+const { cardapioAtivo, linkCardapio, saudacaoCardapio, jaMandouLinkHoje } = require('./cardapio');
 const legacyContext = require('./central/legacy-context');
 const {
   extrairMensagem, downloadMidia, enviarTexto, enviarMidia, manterDigitando, ehEcoDoBot, estadoInstancia,
@@ -610,6 +611,23 @@ async function processarMensagem(msg, requestId) {
       cupom_ativo: ofertaAtiva?.codigo || null,
     });
 
+    // ── Comprovante de um PIX feito no cardápio ─────────────────────────────
+    // O pedido já existe, esperando a equipe conferir o dinheiro. Sem isto o
+    // agente tentaria montar um pedido novo em cima do comprovante.
+    const pixDoCardapio = (isComprovante || tipo === 'documentMessage') && rascunho?.etapa_atual !== 'aguardando_pix'
+      ? (pedidosHoje || []).find(p => p.status === 'aguardando_pix')
+      : null;
+    if (pixDoCardapio) {
+      const lido = comprovanteValor != null ? `, valor lido ${fmt(comprovanteValor)}` : '';
+      await escalarParaAtendente(
+        telefone,
+        `💸 [PIX CARDÁPIO] Comprovante do pedido #${pixDoCardapio.numero_pedido} (${fmt(pixDoCardapio.total)}${lido}) chegou no WhatsApp. Conferir no banco e confirmar na coluna Aguardando PIX do painel.`,
+        requestId,
+        { mensagemCliente: `Recebi o comprovante do seu pedido *#${pixDoCardapio.numero_pedido}*! 📎 A equipe vai conferir e já manda pra cozinha 😊` },
+      );
+      return;
+    }
+
     // ── Comprovante mandado como PDF/arquivo, não como foto ──────────────────
     // WhatsApp entrega comprovante de alguns bancos (ex: Nubank) como
     // documentMessage, não imageMessage — e o agente não sabe ler PDF. Sem
@@ -881,12 +899,30 @@ async function processarMensagem(msg, requestId) {
       return;
     }
 
+    // ── CARDÁPIO DIGITAL ─────────────────────────────────────────────────────
+    // Quem já tem itens no carrinho termina o pedido por aqui, e quem tem
+    // cupom/brinde ativo também: o site não aplica o prêmio.
+    const linkDoCardapio = cardapioAtivo() && !ofertaAtiva && !parseItens(rascunho?.itens).length
+      ? linkCardapio({ deAnuncio: Boolean(msg.adInfo) })
+      : null;
+    // Primeiro contato do dia: saudação fixa com o link, sem passar pela LLM.
+    // Se a pessoa seguir pedindo por aqui, o agente anota normalmente. Quem já
+    // pediu hoje está perguntando do pedido, não querendo o link.
+    let linkJaEnviado = null;
+    if (linkDoCardapio && !(pedidosHoje || []).length && !isComprovante) {
+      if (!jaMandouLinkHoje(await carregarHistorico(telefone, 60))) {
+        await responder(telefone, saudacaoCardapio(pushName, linkDoCardapio), { requestId, etapa: 'cardapio/saudacao' });
+        return;
+      }
+      linkJaEnviado = linkDoCardapio;
+    }
+
     // ── FLUXO 3: agente conversacional ───────────────────────────────────────
     const pararDigitandoAgente = manterDigitando(telefone);
     try {
       const msgParaAgente = `[Cliente: ${pushName} | WhatsApp: ${telefone}]\n${conteudo}`;
       const { texto, atendenteChamado, mostrouCardapio } = await rodarAgente(
-        msgParaAgente, historico, rascunho, requestId, telefone, ofertaAtiva, { pushName, pedidosHoje },
+        msgParaAgente, historico, rascunho, requestId, telefone, ofertaAtiva, { pushName, pedidosHoje, linkDoCardapio: linkJaEnviado },
       );
 
       // Cliente perguntou o cardápio → manda o vídeo do buffet de hoje ANTES
