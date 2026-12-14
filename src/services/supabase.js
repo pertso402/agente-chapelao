@@ -1070,7 +1070,16 @@ async function atualizarStatusPedido(telefone, novoStatus) {
   return pedido;
 }
 
+// Pedidos das últimas 18h do cliente — WhatsApp e cardápio digital. O banco
+// casa o telefone com e sem o 9 (tel_chave), igual ao cardápio.
+async function pedidosDoCliente(telefone) {
+  const { data, error } = await sb.rpc('agente_pedidos_do_cliente', { p_telefone: String(telefone) });
+  if (error) throw new Error(`Supabase/pedidosDoCliente: ${error.message}`);
+  return Array.isArray(data) ? data : [];
+}
+
 module.exports = {
+  pedidosDoCliente,
   carregarHistorico, salvarMensagem,
   carregarRascunho, salvarRascunho, stamparRascunho, atualizarRascunho, limparRascunho,
   tentarIniciarConfirmacao, tentarIniciarPagamento,

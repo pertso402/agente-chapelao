@@ -105,6 +105,11 @@ const DEFINICOES = [
     },
   },
   {
+    name: 'consultar_pedido',
+    description: 'ONDE ESTÁ MEU PEDIDO: mostra a etapa real dos pedidos de hoje deste cliente (feitos pelo WhatsApp OU pelo cardápio digital). Use SEMPRE que o cliente perguntar do pedido ("já saiu?", "vai demorar?", "fiz o pedido no site", "cadê minha marmita", "recebeu meu pedido?"). Nunca invente a etapa — responda só com o que esta tool devolver.',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
     name: 'chamar_atendente',
     description: 'ÚLTIMO RECURSO. Chama um atendente humano E PAUSA seu atendimento por 10 minutos — a conversa para de verdade, então cada chamada sem necessidade é um cliente esperando à toa e uma venda que esfria. Use SOMENTE em: (1) reclamação sobre comida ou entrega que já saiu; (2) alterar ou cancelar pedido JÁ CONFIRMADO; (3) cobrança, valor pago errado, reembolso, nota fiscal; (4) cliente irritado ou pedindo o dono; (5) pergunta sobre pedido de outro dia; (6) Convênio Chapelão — cliente quer saber do convênio com empresas ou levar o Chapelão pra empresa onde trabalha (motivo começando por "🤝 [CONVÊNIO]"). ⛔ NÃO chame para: nome de item que não bate com o cardápio (confirme com o cliente), falta de informação do pedido (pergunte), agendamento (recuse com educação), prazo (você já sabe), endereço incompleto (peça rua e número), mudar item antes de confirmar (é só salvar_dados_pedido de novo), assunto fora do cardápio (encaminhe para o contato de outros assuntos). Nesses casos você tem uma saída melhor que chamar humano: PERGUNTAR ao cliente.',
     parameters: {
@@ -475,6 +480,37 @@ async function executarTool(nome, args, contexto = {}) {
       if (!telefone) return 'ERRO: telefone não disponível.';
       const pedido = await db.atualizarStatusPedido(telefone, args.novo_status);
       return JSON.stringify({ sucesso: true, numero_pedido: pedido.numero_pedido, novo_status: args.novo_status });
+    }
+
+    case 'consultar_pedido': {
+      if (!telefone) return 'ERRO: telefone não disponível.';
+      const pedidos = await db.pedidosDoCliente(telefone);
+      if (!pedidos.length) {
+        return JSON.stringify({ encontrado: false, instrucao: 'Não há pedido de hoje neste número. Pergunte com gentileza se o pedido foi feito por outro número de WhatsApp ou em nome de outra pessoa. Se ele insistir que pediu, chame_atendente.' });
+      }
+      const ETAPA = {
+        aguardando_pix: 'recebido, esperando a confirmação do PIX (a cozinha começa assim que o PIX for conferido)',
+        pendente: 'recebido, na fila da cozinha',
+        preparando: 'sendo preparado na cozinha',
+        pronto: 'pronto',
+        saiu_entrega: 'saiu para entrega com o motoboy',
+        entregue: 'entregue',
+        cancelado: 'cancelado',
+      };
+      return JSON.stringify({
+        encontrado: true,
+        pedidos: pedidos.map(p => ({
+          numero: p.numero,
+          etapa: ETAPA[p.status] || p.status,
+          pronto_para: p.status === 'pronto' ? (p.tipo_entrega === 'retirada' ? 'retirada no balcão' : 'sair para entrega') : undefined,
+          feito_pelo: String(p.canal || '').startsWith('cardapio') ? 'cardápio digital' : 'WhatsApp',
+          pagamento: p.forma_pagamento,
+          comprovante_pix_enviado: p.status === 'aguardando_pix' ? p.comprovante_enviado : undefined,
+          total: p.total,
+          minutos_desde_pedido: p.minutos_desde_pedido,
+        })),
+        instrucao: 'Diga a etapa do pedido mais recente em UMA frase curta e acolhedora, com o número do pedido. Se for PIX esperando confirmação e o comprovante NÃO foi enviado, peça o comprovante aqui mesmo. Se estiver cancelado ou o cliente reclamar de atraso grande, chame_atendente.',
+      });
     }
 
     case 'chamar_atendente': {
