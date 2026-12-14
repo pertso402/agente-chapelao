@@ -1318,6 +1318,55 @@ async function atualizarStatusPedido(telefone, novoStatus) {
   return pedido;
 }
 
+// ─── PIX DO CARDÁPIO ONLINE (14/12) ───────────────────────────────────────────
+// Pedido feito no cardápio com PIX fica em 'aguardando_pix' até alguém
+// conferir o pagamento. O comprovante chega de dois jeitos: anexado no próprio
+// cardápio, ou mandado aqui no WhatsApp. Nos dois, o agente lê a imagem e o
+// BANCO decide (agente_conferir_pix_cardapio): valor igual ao total → vai pra
+// cozinha e imprime; qualquer outra coisa → fica pra equipe conferir no painel.
+const BUCKET_COMPROVANTES = 'comprovantes';
+
+async function buscarPixCardapioPendente(telefone) {
+  const { data, error } = await sb.rpc('agente_pix_cardapio_pendente', { p_tel: String(telefone).replace(/\D/g, '') });
+  if (error) throw new Error(`Supabase/buscarPixCardapioPendente: ${error.message}`);
+  return (Array.isArray(data) ? data[0] : data) || null;
+}
+
+async function comprovantesDoCardapioParaConferir() {
+  const { data, error } = await sb.rpc('agente_comprovantes_para_conferir');
+  if (error) throw new Error(`Supabase/comprovantesParaConferir: ${error.message}`);
+  return data || [];
+}
+
+// valor null = a leitura não deu um valor confiável (vai pra conferência humana)
+async function conferirPixCardapio(pedidoId, valor, path, leitura) {
+  const { data, error } = await sb.rpc('agente_conferir_pix_cardapio', {
+    p_pedido: pedidoId, p_valor: valor, p_path: path || null, p_leitura: leitura || {},
+  });
+  if (error) throw new Error(`Supabase/conferirPixCardapio: ${error.message}`);
+  return data;
+}
+
+// Guarda o comprovante que veio pelo WhatsApp junto do pedido, pra equipe ver
+// a imagem no painel igual quando o cliente anexa pelo cardápio. A pasta é o
+// token do pedido — o mesmo padrão que o cardápio usa.
+async function guardarComprovanteDoWhatsapp(token, base64, mimetype = 'image/jpeg') {
+  const tipo = String(mimetype || 'image/jpeg').split(';')[0];
+  const ext = tipo.includes('png') ? 'png' : tipo.includes('webp') ? 'webp' : 'jpg';
+  const path = `${token}/whatsapp-${Date.now()}.${ext}`;
+  const { error } = await sb.storage.from(BUCKET_COMPROVANTES)
+    .upload(path, Buffer.from(base64, 'base64'), { contentType: tipo, upsert: false });
+  if (error) throw new Error(`Supabase/guardarComprovante: ${error.message}`);
+  return path;
+}
+
+async function baixarComprovante(path) {
+  const { data, error } = await sb.storage.from(BUCKET_COMPROVANTES).download(path);
+  if (error) throw new Error(`Supabase/baixarComprovante: ${error.message}`);
+  const buf = Buffer.from(await data.arrayBuffer());
+  return { base64: buf.toString('base64'), mimetype: data.type || '' };
+}
+
 module.exports = {
   carregarHistorico, salvarMensagem,
   carregarRascunho, salvarRascunho, stamparRascunho, atualizarRascunho, limparRascunho,
@@ -1335,4 +1384,6 @@ module.exports = {
   buscarCupomAtivoPorTelefone, darBaixaCupom,
   verificarPausa, pausarAtendimento, retomarAtendimento, reivindicarFollowups, reivindicarTravados,
   criarAlertaAtendimento,
+  buscarPixCardapioPendente, comprovantesDoCardapioParaConferir, conferirPixCardapio,
+  guardarComprovanteDoWhatsapp, baixarComprovante,
 };

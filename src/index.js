@@ -23,6 +23,8 @@ const {
   pedidosDeHoje,
   buscarLojaAberta, definirLojaAberta, lerMarcador, gravarMarcador,
   reivindicarFollowups, reivindicarTravados,
+  buscarPixCardapioPendente, comprovantesDoCardapioParaConferir, conferirPixCardapio,
+  guardarComprovanteDoWhatsapp, baixarComprovante,
 } = require('./services/supabase');
 const { rodarAgente, confirmarPedido, gerarFollowup, modeloEmUso, relatorioDeConsumo } = require('./agent');
 const { comRetry } = require('./utils/retry');
@@ -457,6 +459,14 @@ async function processarMensagem(msg, requestId) {
         const r = await comRetry(() => analisarImagem(b64, mime), { tentativas: 2, requestId, etapa: 'visao' });
         isComprovante = r.isComprovante;
         comprovanteValor = r.valor;
+
+        // PIX de pedido feito no CARDÁPIO ONLINE: confere aqui e encerra.
+        // Vem antes do "duvidoso" porque, nesse caso, o comprovante também
+        // precisa ir pro pedido certo no painel antes de chamar a equipe.
+        if (r.dados?.eh_comprovante === true
+            && await conferirComprovanteDoCardapio({ telefone, r, b64, mime, requestId })) {
+          return;
+        }
 
         // Parece comprovante mas a leitura não foi confiável (foto borrada,
         // cortada, "agendado"). Nunca liberar pedido nessas condições.
@@ -900,10 +910,11 @@ async function processarMensagem(msg, requestId) {
     }
 
     // ── CARDÁPIO DIGITAL ─────────────────────────────────────────────────────
-    // Quem já tem itens no carrinho termina o pedido por aqui, e quem tem
-    // cupom/brinde ativo também: o site não aplica o prêmio.
-    const linkDoCardapio = cardapioAtivo() && !ofertaAtiva && !parseItens(rascunho?.itens).length
-      ? linkCardapio({ deAnuncio: Boolean(msg.adInfo) })
+    // Quem já tem itens no carrinho termina o pedido por aqui. Quem tem
+    // cupom/brinde ativo recebe o link com o cupom preenchido (14/12: o
+    // cardápio passou a aplicar o prêmio, validado no banco).
+    const linkDoCardapio = cardapioAtivo() && !parseItens(rascunho?.itens).length
+      ? linkCardapio({ deAnuncio: Boolean(msg.adInfo), cupom: ofertaAtiva?.codigo })
       : null;
     // Primeiro contato do dia: saudação fixa com o link, sem passar pela LLM.
     // Se a pessoa seguir pedindo por aqui, o agente anota normalmente. Quem já
@@ -911,7 +922,7 @@ async function processarMensagem(msg, requestId) {
     let linkJaEnviado = null;
     if (linkDoCardapio && !(pedidosHoje || []).length && !isComprovante) {
       if (!jaMandouLinkHoje(await carregarHistorico(telefone, 60))) {
-        await responder(telefone, saudacaoCardapio(pushName, linkDoCardapio), { requestId, etapa: 'cardapio/saudacao' });
+        await responder(telefone, saudacaoCardapio(pushName, linkDoCardapio, ofertaAtiva), { requestId, etapa: 'cardapio/saudacao' });
         return;
       }
       linkJaEnviado = linkDoCardapio;
@@ -1236,6 +1247,114 @@ async function pollarTaxas() {
   }
 }
 
+// ─── COMPROVANTE DE PEDIDO DO CARDÁPIO (mandado no WhatsApp) ──────────────────
+// O cliente fez o pedido no cardápio online, escolheu PIX e mandou o print
+// aqui em vez de anexar lá. O pedido já existe (aguardando_pix): não tem
+// rascunho nem resumo a fechar — só conferir o valor e liberar.
+//
+// Devolve true quando tratou a mensagem (o fluxo normal não roda), false
+// quando não havia pedido do cardápio esperando PIX deste número.
+async function conferirComprovanteDoCardapio({ telefone, r, b64, mime, requestId }) {
+  let pedido;
+  try {
+    pedido = await buscarPixCardapioPendente(telefone);
+  } catch (err) {
+    logger.warn('pix-cardapio/busca-falhou', err.message, { requestId, telefone });
+    return false;
+  }
+  if (!pedido) return false;
+
+  // Pedido montado AQUI no chat e esperando PIX tem prioridade: é dele que o
+  // cliente estava falando agora (FLUXO 1 cuida disso).
+  const rascunho = await carregarRascunho(telefone).catch(() => null);
+  if (rascunho?.etapa_atual === 'aguardando_pix') return false;
+
+  const path = await guardarComprovanteDoWhatsapp(pedido.token, b64, mime).catch((err) => {
+    logger.warn('pix-cardapio/guardar-falhou', err.message, { requestId, telefone, numero: pedido.numero });
+    return null;
+  });
+
+  // Leitura duvidosa nunca libera: vai sem valor e cai na conferência humana.
+  const valor = r.isComprovante ? r.valor : null;
+  let res;
+  try {
+    res = await conferirPixCardapio(pedido.id, valor, path, { fonte: 'whatsapp', confianca: r.confianca, analise: r.analise });
+  } catch (err) {
+    logger.error('pix-cardapio/conferir-falhou', err.message, { requestId, telefone, numero: pedido.numero });
+    await escalarParaAtendente(telefone, `🤖 [ERRO TÉCNICO] Falha ao conferir o PIX do pedido #${pedido.numero} (cardápio): ${err.message}`, requestId, {
+      mensagemCliente: 'Recebi seu comprovante! 📎 Tive um probleminha pra conferir automático, então já avisei a equipe — alguém libera seu pedido em instantes 🙏',
+    });
+    return true;
+  }
+
+  if (res?.ok) {
+    logger.info('pix-cardapio/liberado', 'Comprovante do WhatsApp conferido, pedido do cardápio foi pra cozinha', {
+      requestId, telefone, numero: res.numero, total: res.total,
+    });
+    await responder(telefone, `✅ Comprovante conferido, pagamento certinho! Seu pedido *#${res.numero}* já tá indo pra cozinha 🍲`,
+      { requestId, etapa: 'pix-cardapio-ok' });
+    return true;
+  }
+  if (res?.motivo === 'nao_aguarda') return false; // alguém já conferiu no meio tempo
+
+  const divergente = res?.motivo === 'valor';
+  await escalarParaAtendente(telefone,
+    divergente
+      ? `💸 [PIX CARDÁPIO DIVERGENTE] Pedido #${res.numero}: total ${fmt(res.total)}, comprovante ${fmt(r.valor)}. O pedido NÃO foi pra cozinha — conferir no painel.`
+      : `💸 [PIX CARDÁPIO ILEGÍVEL] Pedido #${res?.numero ?? pedido.numero}: comprovante sem leitura segura (confiança: ${r.confianca}). Conferir no painel. Leitura: ${r.analise}`,
+    requestId,
+    {
+      mensagemCliente: divergente
+        ? `Recebi seu comprovante! 📎 Só que o valor não bateu com o total do pedido *#${res.numero}* (${fmt(res.total)}), então vou pedir pra alguém da equipe conferir antes de mandar pra cozinha. Já já te falo! 🙏`
+        : 'Recebi seu comprovante! 📎 Só que a imagem ficou meio difícil de ler aqui — vou pedir pra alguém da equipe conferir pra não ter erro. É rapidinho! 🙏',
+    });
+  return true;
+}
+
+// ─── COMPROVANTE ANEXADO NO CARDÁPIO ──────────────────────────────────────────
+// Mesmo critério de cima, pra quem anexou o comprovante na página do pedido.
+// Roda no poller: o cardápio só grava o arquivo, quem lê é o agente.
+async function pollarComprovantesCardapio() {
+  const lista = (await comprovantesDoCardapioParaConferir()) || [];
+  for (const p of lista) {
+    const requestId = uuid().slice(0, 8);
+    try {
+      const arq = await baixarComprovante(p.comprovante_path);
+      // A visão lê foto; PDF e HEIC ficam pra equipe.
+      const ehFoto = /^image\/(jpe?g|png|webp)$/i.test(arq.mimetype || '') || /\.(jpe?g|png|webp)$/i.test(p.comprovante_path);
+      const r = ehFoto
+        ? await comRetry(() => analisarImagem(arq.base64, arq.mimetype || 'image/jpeg'), { tentativas: 2, requestId, etapa: 'visao-cardapio' })
+        : null;
+      const valor = r?.isComprovante ? r.valor : null;
+      const res = await conferirPixCardapio(p.id, valor, null, {
+        fonte: 'cardapio', confianca: r?.confianca || null, analise: r?.analise || 'arquivo que não é foto (PDF/HEIC)',
+      });
+
+      if (res?.ok) {
+        logger.info('pix-cardapio/liberado', 'Comprovante anexado no cardápio conferido, pedido foi pra cozinha', {
+          requestId, numero: res.numero, total: res.total,
+        });
+        await responder(p.telefone, `✅ Pagamento conferido! Seu pedido *#${res.numero}* já tá indo pra cozinha 🍲`,
+          { requestId, etapa: 'pix-cardapio-ok' })
+          .catch((err) => logger.warn('pix-cardapio/aviso-falhou', err.message, { requestId, numero: res.numero }));
+        continue;
+      }
+      if (res?.motivo === 'nao_aguarda') continue;
+
+      const motivo = !ehFoto
+        ? `💸 [PIX CARDÁPIO] Pedido #${res.numero}: comprovante em PDF/arquivo — conferir no painel.`
+        : res?.motivo === 'valor'
+          ? `💸 [PIX CARDÁPIO DIVERGENTE] Pedido #${res.numero}: total ${fmt(res.total)}, comprovante ${r?.valor == null ? 'sem valor' : fmt(r.valor)}. NÃO foi pra cozinha — conferir no painel.`
+          : `💸 [PIX CARDÁPIO ILEGÍVEL] Pedido #${res.numero}: comprovante sem leitura segura (${r?.confianca || '?'}). Conferir no painel.`;
+      await criarAlertaAtendimento(p.telefone, p.nome, motivo);
+      logger.warn('pix-cardapio/conferencia-humana', motivo, { requestId, numero: res?.numero });
+    } catch (err) {
+      // Sem marcar: tenta de novo no próximo ciclo (ex.: visão fora do ar).
+      logger.error('pix-cardapio/poller-erro', err.message, { requestId, numero: p.numero });
+    }
+  }
+}
+
 let pollando = false;
 async function pollar() {
   if (pollando) return;
@@ -1243,6 +1362,8 @@ async function pollar() {
   try {
     await sincronizarLoja();
     await pollarTaxas();
+    await pollarComprovantesCardapio()
+      .catch((err) => logger.error('pix-cardapio/poller-falhou', err.message, { stack: err.stack }));
     await pollarFollowups();
     await pollarTravados();
     logger.info('poller/heartbeat', 'Ciclo do poller concluído', {});
@@ -1282,6 +1403,6 @@ if (require.main === module) startLegacy();
 
 module.exports = {
   startLegacy, processarMensagem,
-  app, pollar, sincronizarLoja, pollarFollowups, pollarTravados, pollarTaxas,
-  _testes: { agruparMensagem, despachar, ehConfirmacao },
+  app, pollar, sincronizarLoja, pollarFollowups, pollarTravados, pollarTaxas, pollarComprovantesCardapio,
+  _testes: { agruparMensagem, despachar, ehConfirmacao, conferirComprovanteDoCardapio },
 };

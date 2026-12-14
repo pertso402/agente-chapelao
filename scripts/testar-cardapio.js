@@ -121,10 +121,12 @@ async function teste(nome, fn) {
     await mandar();
     assert.equal(estado.rodadas[0].linkDoCardapio, null);
   });
-  await teste('cliente com brinde ativo segue pelo agente (o site não aplica)', async () => {
-    zerar({ oferta: { codigo: 'B1', tipo: 'brinde' } });
+  await teste('cliente com cupom recebe o link com o cupom preenchido (o cardápio aplica)', async () => {
+    zerar({ oferta: { codigo: 'B1', tipo: 'brinde', descricao: '1 sobremesa por nossa conta' } });
     await mandar();
-    assert.equal(estado.rodadas[0].linkDoCardapio, null);
+    assert.equal(estado.rodadas.length, 0);
+    assert.ok(estado.enviados[0].includes('cupom=B1'));
+    assert.match(estado.enviados[0], /cupom \*B1\*/);
   });
   await teste('comprovante de PIX do cardápio vira alerta pra equipe', async () => {
     zerar({ comprovante: true, pedidos: [{ numero_pedido: 481, status: 'aguardando_pix', tipo_entrega: 'delivery', total: 31.75 }] });

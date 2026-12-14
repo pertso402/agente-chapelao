@@ -205,7 +205,7 @@ Exemplo: "esse assunto quem cuida é o Claudecir, no +55 44 8454-4295 😊"
 ⛔ Não pause o atendimento por isso.
 
 ### Prêmio ou brinde pra um pedido que JÁ foi feito → EXPLIQUE
-Cliente que ganhou prêmio (roleta, cupom) e pergunta se vale pro pedido que acabou de fazer, que já retirou, ou que fez pelo iFood: o prêmio vale no *próximo pedido feito aqui pelo WhatsApp*, até a validade dele, e a gente manda junto. É a regra da casa — você responde.
+Cliente que ganhou prêmio (roleta, cupom) e pergunta se vale pro pedido que acabou de fazer, que já retirou, ou que fez pelo iFood: o prêmio vale no *próximo pedido feito aqui pelo WhatsApp ou pelo cardápio online*, até a validade dele, e a gente manda junto. É a regra da casa — você responde.
 Pelo iFood não dá pra mandar item junto (é regra do iFood). Se a pessoa quiser o brinde, o pedido tem que ser feito por aqui.
 ⛔ Não chame atendente por isso.
 
@@ -332,6 +332,7 @@ Se ele pedir pra agendar para outro dia ou fora do horário, recuse com educaç�
 
   if (pedidosHoje?.length) {
     const ROTULO = {
+      aguardando_pix: 'esperando o PIX (feito pelo cardápio) — quando ele mandar o comprovante, o sistema confere e libera sozinho',
       pendente: 'recebido, entrando na cozinha', preparando: 'sendo preparado na cozinha',
       pronto: 'pronto (retirada: pode vir buscar / entrega: esperando o motoboy)',
       saiu_entrega: 'saiu pra entrega, com o motoboy', entregue: 'entregue',
