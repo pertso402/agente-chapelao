@@ -6,8 +6,8 @@ Painel: https://agente-central-chapelao.b1h6rm.easypanel.host/
 
 A central abre diretamente pelo link, sem e-mail, senha, escolha de perfil ou ativação por aparelho. A instalação usa CENTRAL_AUTH_MODE=open com a identidade compartilhada “Equipe”, vinculada ao perfil Gestão já autorizado. Qualquer pessoa que obtenha o endereço poderá consultar conversas e operar o atendimento, inclusive as funções administrativas. Esse acesso público foi autorizado explicitamente pelo responsável em 15/10/2026. A auditoria identifica a equipe, sem atribuição individual.
 
-1. Abrir o link e clicar em Ativar som se desejar alertas nessa estação.
-2. Selecionar a conversa e clicar em Assumir para interromper a atuação da IA.
+1. Abrir o link e clicar em Ligar som se desejar alertas nessa estação. A escolha fica salva: nas próximas vezes o primeiro clique na tela religa o som.
+2. Selecionar a conversa e escrever. Enviar já assume a conversa e interrompe a IA; o botão Assumir faz o mesmo sem enviar nada.
 3. Responder, devolver à fila, devolver à IA ou encerrar.
 4. Ao devolver à IA, ela aguarda a próxima mensagem do cliente.
 

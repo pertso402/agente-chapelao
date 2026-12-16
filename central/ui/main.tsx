@@ -1,308 +1,131 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import "@fontsource-variable/figtree/wght.css";
 import "./style.css";
-type Config = {
-  supabaseUrl: string;
-  publishableKey: string;
-  restaurantId: string;
-  demo: boolean;
-  authMode: "password" | "internal_network" | "trusted_device" | "open";
-};
-type Me = { id: string; name: string; role: string };
-type Instance = {
-  id: string;
-  label: string;
-  ai_enabled: boolean;
-  connection_state: string;
-  checked_at: string;
-};
-type Member = { user_id: string; display_name: string; role: string };
-type Conversation = {
-  id: string;
-  instance_id: string;
-  customer_name: string;
-  phone: string | null;
-  chat_jid: string;
-  state: string;
-  assignee_id: string | null;
-  label?: string;
-  reason_detail?: string;
-  reason_code?: string;
-  summary?: string;
-  waiting_since?: string;
-  created_at: string;
-  cycle: number;
-  last_at?: string;
-  last_text?: string | null;
-  last_direction?: string | null;
-  last_kind?: string | null;
-};
-type Message = {
-  id: string;
-  direction: string;
-  author: string;
-  author_id: string | null;
-  kind: string;
-  text: string;
-  status: string;
-  created_at: string;
-  provider_at: string | null;
-  cycle: number;
-};
-const stateNames: Record<string, string> = {
-  waiting_human: "Precisa de ajuda",
-  human: "Atendimento humano",
-  ai: "Com a IA",
-  closed: "Encerrada",
-};
-const statuses: Record<string, string> = {
-  pending: "Na fila de envio",
-  sending: "Enviando…",
-  accepted: "Aceita pela API",
-  delivered: "Entregue",
-  read: "Lida",
-  failed: "Falhou",
-  unknown: "Envio incerto · confira antes de reenviar",
-  cancelled: "Cancelada",
-  received: "Recebida",
-};
-function initials(name: string) {
-  return name
-    .split(" ")
-    .slice(0, 2)
-    .map((n) => n[0])
-    .join("")
-    .toUpperCase();
+import { ChoosePerson, Login } from "./access";
+import { Confirm, Settings, type Question } from "./dialogs";
+import { Icon, Logo, Ticks } from "./icons";
+import { Media, RichText } from "./messages";
+import {
+  caption, day, displayName, elapsed, hasName, hour, initials, minutesSince,
+  numberName, phone, preview, readResponse, reason, reasonDetail, tint, when,
+  type Config, type Conversation, type Instance, type Me, type Member, type Message,
+} from "./shared";
+
+// Uma lista só, na ordem do que precisa de atenção.
+const SECTIONS = [
+  { id: "waiting_human", title: "Esperando você" },
+  { id: "human", title: "Em atendimento" },
+  { id: "ai", title: "A IA está cuidando" },
+  { id: "closed", title: "Encerradas" },
+] as const;
+type Section = { items: Conversation[]; hasMore: boolean };
+const LATE_MINUTES = 10; // espera a partir da qual o aviso fica vermelho
+const POLL_MS = 1500;
+
+function remembered(key: string, fallback: string) {
+  try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
 }
-function hour(date: string) {
-  return new Date(date).toLocaleTimeString("pt-BR", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+function remember(key: string, value: string) {
+  try { localStorage.setItem(key, value); } catch { /* navegação privada */ }
 }
-// Horário no estilo do WhatsApp: hora se for hoje, "ontem" ou a data.
-function when(date: string) {
-  const d = new Date(date),
-    today = new Date();
-  const days = Math.round(
-    (new Date(today.toDateString()).getTime() -
-      new Date(d.toDateString()).getTime()) /
-      86400000,
-  );
-  if (days <= 0) return hour(date);
-  if (days === 1) return "ontem";
-  return d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" });
-}
-function displayName(c: Conversation) {
-  return /[\p{L}\d]/u.test(c.customer_name || "")
-    ? c.customer_name
-    : c.phone
-      ? "+" + c.phone
-      : "Cliente";
-}
-const kinds: Record<string, string> = {
-  image: "📷 Imagem",
-  audio: "🎤 Áudio",
-  document: "📎 Documento",
-  video: "🎬 Vídeo",
-  sticker: "Figurinha",
-};
-function preview(c: Conversation) {
-  const text =
-    c.last_text?.trim() ||
-    (c.last_kind && kinds[c.last_kind]) ||
-    c.reason_detail ||
-    stateNames[c.state];
-  return (c.last_direction === "out" ? "↩ " : "") + text;
-}
-function elapsed(date: string) {
-  const m = Math.max(
-    0,
-    Math.floor((Date.now() - new Date(date).getTime()) / 60000),
-  );
-  return m < 1
-    ? "agora"
-    : m < 60
-      ? m + " min"
-      : Math.floor(m / 60) + "h " + (m % 60) + "min";
-}
-function Icon({ name, size = 20 }: { name: string; size?: number }) {
-  const paths: Record<string, React.ReactNode> = {
-    chat: (
-      <>
-        <path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9H13a8.5 8.5 0 0 1 8 8v.5Z" />
-      </>
-    ),
-    search: (
-      <>
-        <circle cx="10.5" cy="10.5" r="6.5" />
-        <path d="m16 16 4 4" />
-      </>
-    ),
-    bell: (
-      <>
-        <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" />
-      </>
-    ),
-    send: (
-      <>
-        <path d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13" />
-      </>
-    ),
-    check: <path d="m5 12 4 4L19 6" />,
-    clock: (
-      <>
-        <circle cx="12" cy="12" r="9" />
-        <path d="M12 7v5l3 2" />
-      </>
-    ),
-    arrow: <path d="m9 5 7 7-7 7" />,
-    logout: (
-      <>
-        <path d="M9 4H4v16h5M14 8l4 4-4 4M8 12h10" />
-      </>
-    ),
-    user: (
-      <>
-        <circle cx="12" cy="8" r="4" />
-        <path d="M4 21v-2a8 8 0 0 1 16 0v2" />
-      </>
-    ),
-    robot: (
-      <>
-        <rect x="4" y="7" width="16" height="13" rx="3" />
-        <path d="M12 3v4M8 12h1M15 12h1M9 16h6M1 11v5M23 11v5" />
-      </>
-    ),
-    sound: (
-      <>
-        <path d="m11 5-6 4H2v6h3l6 4V5ZM16 8a6 6 0 0 1 0 8M19 4a11 11 0 0 1 0 16" />
-      </>
-    ),
-    settings: (
-      <>
-        <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" />
-        <circle cx="12" cy="12" r="5" />
-      </>
-    ),
-  };
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      {paths[name] || paths.chat}
-    </svg>
-  );
-}
-// Activation credentials stay in the fragment, never query strings or referrers.
+
+// A credencial de ativação fica no fragmento, nunca na query ou no referrer.
 let activationToken = new URLSearchParams(window.location.hash.slice(1)).get("activate");
 if (activationToken) window.history.replaceState(null, "", window.location.pathname + window.location.search);
-async function readResponse(response: Response) {
-  try { return await response.json(); }
-  catch { throw new Error("A central está temporariamente indisponível. Tente novamente."); }
+
+function Avatar({ c }: { c: Conversation }) {
+  return (
+    <span className={"avatar " + tint(c.id)} aria-hidden="true">
+      {hasName(c) ? initials(c.customer_name) : <Icon name="user" />}
+    </span>
+  );
 }
+
 function App() {
-  const [config, setConfig] = useState<Config | null>(null),
-    [client, setClient] = useState<SupabaseClient | null>(null),
-    [token, setToken] = useState("");
-  const [me, setMe] = useState<Me | null>(null),
-    [instances, setInstances] = useState<Instance[]>([]),
-    [team, setTeam] = useState<Member[]>([]);
-  const [list, setList] = useState<Conversation[]>([]),
-    [selected, setSelected] = useState<Conversation | null>(null),
-    [messages, setMessages] = useState<Message[]>([]);
-  const [tab, setTab] = useState("waiting_human"),
-    [instance, setInstance] = useState(""),
-    [search, setSearch] = useState(""),
-    [query, setQuery] = useState("");
-  const [hasMore, setHasMore] = useState(false),
-    [older, setOlder] = useState(false),
-    [pending, setPending] = useState(0),
-    [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [error, setError] = useState(""),
-    [syncError, setSyncError] = useState(""),
-    [notice, setNotice] = useState(""),
-    [busy, setBusy] = useState(""),
-    [connection, setConnection] = useState("Conectando…"),
-    [sound, setSound] = useState(false);
-  const [internalMembers, setInternalMembers] = useState<
-    { user_id: string; display_name: string }[]
-  >([]);
-  const [operator, setOperator] = useState("");
+  const [config, setConfig] = useState<Config | null>(null);
+  const [client, setClient] = useState<SupabaseClient | null>(null);
+  const [token, setToken] = useState("");
+  const [me, setMe] = useState<Me | null>(null);
+  const [instances, setInstances] = useState<Instance[]>([]);
+  const [team, setTeam] = useState<Member[]>([]);
+  const [sections, setSections] = useState<Record<string, Section>>({});
+  const [closedUp, setClosedUp] = useState<string[]>(() => remembered("central.fechadas", "closed").split(",").filter(Boolean));
+  const [selected, setSelected] = useState<Conversation | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [older, setOlder] = useState(false);
+  const [instance, setInstance] = useState("");
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [pending, setPending] = useState(0);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [error, setError] = useState("");
+  const [offline, setOffline] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState("");
+  const [sound, setSound] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [question, setQuestion] = useState<Question | null>(null);
+  const [internalMembers, setInternalMembers] = useState<{ user_id: string; display_name: string }[]>([]);
   const [internalLoading, setInternalLoading] = useState(false);
-  const [email, setEmail] = useState(""),
-    [password, setPassword] = useState(""),
-    [loginBusy, setLoginBusy] = useState(false),
-    [settings, setSettings] = useState(false),
-    [transfer, setTransfer] = useState("");
-  const [reset, setReset] = useState(false),
-    [recovery, setRecovery] = useState(false);
-  const [access, setAccess] = useState<(Member & { active: boolean })[]>([]);
-  const [operations, setOperations] = useState<{
-    jobs: { type: string; status: string; count: number }[];
-    messages: { status: string; count: number }[];
-  } | null>(null);
-  const audio = useRef<AudioContext | null>(null),
-    leader = useRef(false),
-    countRef = useRef(0),
-    keys = useRef(new Map<string, string>()),
-    generation = useRef(0),
-    scroll = useRef<HTMLDivElement | null>(null),
-    selectedId = useRef<string | null>(null);
-  const logout = useCallback(async () => {
-    if (config && config.authMode !== "password") {
-      const response = await fetch("/api/internal/logout", { method: "POST" });
-      if (!response.ok) {
-        setError(
-          "Não foi possível trocar a pessoa responsável. Tente novamente.",
-        );
-        return;
-      }
-    }
+  const [recovery, setRecovery] = useState(false);
+
+  const audio = useRef<AudioContext | null>(null);
+  const leader = useRef(false);
+  const countRef = useRef(0);
+  const keys = useRef(new Map<string, string>());
+  const generation = useRef(0);
+  const metaAt = useRef(0);
+  const pages = useRef<Record<string, number>>({});
+  const selectedId = useRef<string | null>(null);
+  const scroller = useRef<HTMLDivElement | null>(null);
+  const atBottom = useRef(true);
+  const anchor = useRef<number | null>(null);
+  const composer = useRef<HTMLTextAreaElement | null>(null);
+
+  const open = config?.authMode === "open";
+
+  // ─── Acesso ────────────────────────────────────────────────────────────────
+  const clearSession = useCallback(() => {
+    selectedId.current = null;
+    metaAt.current = 0;
     setToken("");
     setMe(null);
-    setList([]);
+    setSections({});
     setMessages([]);
     setSelected(null);
     setDrafts({});
     setSound(false);
+  }, []);
+  const logout = useCallback(async () => {
+    if (config && config.authMode !== "password") {
+      const response = await fetch("/api/internal/logout", { method: "POST" });
+      if (!response.ok) {
+        setError("Não foi possível trocar a pessoa. Tente novamente.");
+        return;
+      }
+    }
+    clearSession();
     if (client) await client.auth.signOut();
-  }, [client, config]);
+  }, [client, config, clearSession]);
   useEffect(() => {
     fetch("/api/config")
       .then((r) => readResponse(r))
       .then((c: Config) => {
         setConfig(c);
-        if (c.authMode === "open") { setToken("shared-access"); return; }
+        if (c.authMode === "open") return setToken("shared-access");
         if (c.authMode !== "password") return;
-        if (c.demo) {
-          setToken("demo");
-          return;
-        }
-        if (!c.demo) {
-          const sb = createClient(c.supabaseUrl, c.publishableKey);
-          setClient(sb);
-          sb.auth
-            .getSession()
-            .then(({ data }) => setToken(data.session?.access_token || ""));
-          sb.auth.onAuthStateChange((event, session) => {
-            setToken(session?.access_token || "");
-            if (event === "PASSWORD_RECOVERY") setRecovery(true);
-          });
-        }
+        if (c.demo) return setToken("demo");
+        const sb = createClient(c.supabaseUrl, c.publishableKey);
+        setClient(sb);
+        sb.auth.getSession().then(({ data }) => setToken(data.session?.access_token || ""));
+        sb.auth.onAuthStateChange((event, session) => {
+          setToken(session?.access_token || "");
+          if (event === "PASSWORD_RECOVERY") setRecovery(true);
+        });
       })
-      .catch(() =>
-        setError("Não foi possível carregar a central. Recarregue a página."),
-      );
+      .catch(() => setError("Não foi possível abrir a central. Recarregue a página."));
   }, []);
   useEffect(() => {
     if (!config || config.authMode === "password" || config.authMode === "open" || token) return;
@@ -310,117 +133,98 @@ function App() {
     setInternalLoading(true);
     const activate = activationToken;
     activationToken = null;
-    const ready = activate ? fetch("/api/internal/enroll", {
-      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({token:activate})
-    }).then(async r => { const v=await readResponse(r); if(!r.ok) throw new Error(v.error || "Não foi possível ativar este aparelho."); }) : Promise.resolve();
-    ready.then(() => fetch("/api/internal/access"))
-      .then(async (r) => {
+    (async () => {
+      try {
+        if (activate) {
+          const r = await fetch("/api/internal/enroll", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: activate }),
+          });
+          const v = await readResponse(r);
+          if (!r.ok) throw new Error(v.error || "Não foi possível ativar este aparelho.");
+        }
+        const r = await fetch("/api/internal/access");
         const v = await readResponse(r);
         if (!r.ok) throw new Error(v.error || "Acesso interno indisponível.");
-        return v;
-      })
-      .then((v) => {
         if (!active) return;
         setInternalMembers(v.members);
         if (v.selected) setToken("internal-session");
-      })
-      .catch((e) => {
-        if (active) setError(e.message);
-      })
-      .finally(() => {
+      } catch (e) {
+        if (active) setError((e as Error).message);
+      } finally {
         if (active) setInternalLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+      }
+    })();
+    return () => { active = false; };
   }, [config, token]);
-  async function enterInternal(event: React.FormEvent) {
-    event.preventDefault();
-    setLoginBusy(true);
-    setError("");
-    try {
-      const r = await fetch("/api/internal/select", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId: operator }),
-      });
-      const v = await readResponse(r);
-      if (!r.ok) throw new Error(v.error || "Não foi possível entrar.");
-      setToken("internal-session");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setLoginBusy(false);
-    }
-  }
+
   const api = useCallback(
     async (url: string, init: RequestInit = {}) => {
       const response = await fetch("/api" + url, {
         ...init,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer " + token,
-          ...init.headers,
-        },
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token, ...init.headers },
       });
-      if (response.status === 401 || response.status === 403) {
-        if (
-          response.status === 401 ||
-          (response.status === 403 && !init.method)
-        ) {
-          setMe(null);
-          setToken("");
-          setList([]);
-          setMessages([]);
-          setSelected(null);
-          setDrafts({});
-          setSound(false);
-        }
-      }
+      // No acesso aberto não há sessão para refazer: só mostra o erro.
+      if (!open && (response.status === 401 || (response.status === 403 && !init.method))) clearSession();
       const value = await readResponse(response);
-      if (!response.ok) throw new Error(value.error || "A operação falhou.");
+      if (!response.ok) throw new Error(value.error || "Não deu certo. Tente de novo.");
       return value;
     },
-    [token],
+    [token, open, clearSession],
   );
+
+  // ─── Aviso sonoro ──────────────────────────────────────────────────────────
   const tone = useCallback(async () => {
     const a = audio.current;
     if (!a) return;
     await a.resume();
-    const o = a.createOscillator(),
-      g = a.createGain();
-    o.connect(g);
-    g.connect(a.destination);
-    o.frequency.value = 640;
-    g.gain.setValueAtTime(0.12, a.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + 0.45);
-    o.start();
-    o.stop(a.currentTime + 0.5);
+    [660, 880].forEach((frequency, i) => {
+      const o = a.createOscillator(), g = a.createGain(), start = a.currentTime + i * 0.16;
+      o.connect(g);
+      g.connect(a.destination);
+      o.frequency.value = frequency;
+      g.gain.setValueAtTime(0.14, start);
+      g.gain.exponentialRampToValueAtTime(0.001, start + 0.4);
+      o.start(start);
+      o.stop(start + 0.45);
+    });
   }, []);
+  const turnSoundOn = useCallback(async () => {
+    try {
+      audio.current ??= new AudioContext();
+      await tone();
+      setSound(true);
+      remember("central.som", "1");
+    } catch {
+      setSound(false);
+      setError("O navegador bloqueou o som. Clique no sino para tentar de novo.");
+    }
+  }, [tone]);
+  // Os navegadores só liberam som depois de um clique. Quem já tinha ligado
+  // não precisa procurar o botão: o primeiro clique na tela religa.
   useEffect(() => {
-    let release: (() => void) | undefined;
-    let alive = true,
-      trying = false;
+    if (!token || remembered("central.som", "") !== "1") return;
+    const wake = (e: Event) => {
+      if (!(e.target as Element).closest?.("[data-som]")) turnSoundOn();
+    };
+    window.addEventListener("click", wake, { once: true });
+    return () => window.removeEventListener("click", wake);
+  }, [token, turnSoundOn]);
+  // Com várias abas abertas, só uma toca.
+  useEffect(() => {
+    let release: (() => void) | undefined, alive = true, trying = false;
     const take = () => {
       if (trying || !navigator.locks) return;
       trying = true;
       navigator.locks
-        .request(
-          "chapelao-alert-sound",
-          { ifAvailable: true },
-          async (lock) => {
-            if (lock && alive) {
-              leader.current = true;
-              await new Promise<void>((r) => {
-                release = r;
-              });
-              leader.current = false;
-            }
-          },
-        )
-        .finally(() => {
-          trying = false;
-        });
+        .request("chapelao-alert-sound", { ifAvailable: true }, async (lock) => {
+          if (!lock || !alive) return;
+          leader.current = true;
+          await new Promise<void>((r) => { release = r; });
+          leader.current = false;
+        })
+        .finally(() => { trying = false; });
     };
     take();
     const t = setInterval(take, 3000);
@@ -433,217 +237,224 @@ function App() {
   }, []);
   useEffect(() => {
     countRef.current = pending;
-    if (sound && pending > 0 && leader.current)
-      tone().catch(() => setSound(false));
+    document.title = (pending ? `(${pending}) ` : "") + "Central Chapelão";
+    if (sound && pending > 0 && leader.current) tone().catch(() => setSound(false));
   }, [pending, sound, tone]);
   useEffect(() => {
     if (!sound) return;
     const t = setInterval(() => {
-      if (countRef.current > 0 && leader.current)
-        tone().catch(() => setSound(false));
+      if (countRef.current > 0 && leader.current) tone().catch(() => setSound(false));
     }, 30000);
     return () => clearInterval(t);
   }, [sound, tone]);
+
+  // ─── Dados ─────────────────────────────────────────────────────────────────
   useEffect(() => {
-    const t = setTimeout(() => setQuery(search), 250);
+    const t = setTimeout(() => setQuery(search.trim()), 250);
     return () => clearTimeout(t);
   }, [search]);
-  const params = useCallback(
-    () =>
-      "?" +
-      new URLSearchParams({
-        state: tab === "mine" ? "human" : tab,
-        ...(tab === "mine" ? { mine: "true" } : {}),
+
+  // Busca as páginas que a pessoa já abriu, para a lista não encolher sozinha
+  // a cada atualização.
+  const loadSection = useCallback(
+    async (state: string): Promise<Section> => {
+      const base = "/conversations?" + new URLSearchParams({
+        state,
+        ...(state === "human" && !open ? { mine: "true" } : {}),
         ...(instance ? { instance } : {}),
         ...(query ? { search: query } : {}),
-      }),
-    [tab, instance, query],
+      });
+      let items: Conversation[] = [], hasMore = true;
+      for (let n = 0; hasMore && n < (pages.current[state] || 1); n++) {
+        const r = await api(base + (items.length ? "&after=" + items.at(-1)!.id : ""));
+        items = [...items, ...r.items.filter((x: Conversation) => !items.some((c) => c.id === x.id))];
+        hasMore = r.hasMore;
+      }
+      return { items, hasMore };
+    },
+    [api, instance, query, open],
   );
   const loadMessages = useCallback(
     async (id: string, before?: string) => {
-      const r = await api(
-        "/conversations/" +
-          id +
-          "/messages" +
-          (before ? "?before=" + before : ""),
-      );
+      const r = await api("/conversations/" + id + "/messages" + (before ? "?before=" + before : ""));
       if (selectedId.current !== id) return;
-      setMessages((old) =>
-        before
-          ? [
-              ...r.items,
-              ...old.filter(
-                (m) => !r.items.some((n: Message) => n.id === m.id),
-              ),
-            ]
-          : r.items,
-      );
-      setOlder(r.hasMore);
+      const fresh: Message[] = r.items;
+      if (before) {
+        const el = scroller.current;
+        anchor.current = el ? el.scrollHeight - el.scrollTop : null;
+        atBottom.current = false;
+        setMessages((old) => [...fresh.filter((m) => !old.some((o) => o.id === m.id)), ...old]);
+        setOlder(r.hasMore);
+        return;
+      }
+      // Mantém o histórico antigo que já foi aberto acima da página atual.
+      setMessages((old) => {
+        const start = fresh.length ? old.findIndex((m) => m.id === fresh[0].id) : -1;
+        if (start <= 0) setOlder(r.hasMore);
+        return start > 0 ? [...old.slice(0, start), ...fresh] : fresh;
+      });
     },
     [api],
   );
+  const visible = useCallback((id: string) => !!query || id === "waiting_human" || !closedUp.includes(id), [query, closedUp]);
   const refresh = useCallback(async () => {
-    if (!token) return;
+    if (!token || !config) return;
     const gen = ++generation.current;
+    const current = () => gen === generation.current;
     try {
-      const [who, nums, members, convos, queue] = await Promise.all([
-        api("/me"),
-        api("/instances"),
-        api("/team"),
-        api("/conversations" + params()),
-        api("/queue-count"),
-      ]);
-      if (gen !== generation.current) return;
-      setMe(who);
-      setInstances(nums);
-      setTeam(members);
-      setList(convos.items);
-      setHasMore(convos.hasMore);
-      setPending(queue.count);
-      setSyncError("");
-      if (config && config.authMode !== "password")
-        setConnection(config.demo ? "Demonstração local" : "Atualização automática");
+      if (Date.now() - metaAt.current > 10000) {
+        const [who, numbers, members] = await Promise.all([api("/me"), api("/instances"), api("/team")]);
+        if (!current()) return;
+        metaAt.current = Date.now();
+        setMe(who);
+        setInstances(numbers);
+        setTeam(members);
+      }
+      const wanted = SECTIONS.map((s) => s.id).filter(visible);
       const id = selectedId.current;
-      if (id) {
-        const detail = await api("/conversations/" + id);
-        if (selectedId.current === id)
-          setSelected((old) => ({
-            ...old,
-            ...detail,
-            label: nums.find((i: Instance) => i.id === detail.instance_id)
-              ?.label,
-          }));
+      const [queue, detail, ...loaded] = await Promise.all([
+        api("/queue-count"),
+        id ? api("/conversations/" + id) : null,
+        ...wanted.map(loadSection),
+      ]);
+      if (!current()) return;
+      setPending(queue.count);
+      setSections(Object.fromEntries(wanted.map((s, i) => [s, loaded[i]])));
+      setOffline(false);
+      if (id && selectedId.current === id) {
+        const row = loaded.flatMap((s) => s.items).find((c) => c.id === id);
+        setSelected((old) => old && { ...old, ...row, ...detail });
         await loadMessages(id);
       }
-    } catch (e) {
-      setSyncError("Não foi possível atualizar agora. Tentando reconectar automaticamente…");
-      setConnection("Reconectando…");
+    } catch {
+      if (current()) setOffline(true);
     }
-  }, [token, api, params, loadMessages, config?.authMode, config?.demo]);
+  }, [token, config, api, visible, loadSection, loadMessages]);
   useEffect(() => {
-    if (!token) return;
-    refresh();
-    const t = setInterval(
-      refresh,
-      config && config.authMode !== "password" ? 1500 : 30000,
-    );
-    const focus = () => {
-      if (!document.hidden) refresh();
+    if (!token || !config) return;
+    let alive = true, t: ReturnType<typeof setTimeout>;
+    // Só agenda a próxima quando a atual termina: em conexão lenta os pedidos
+    // não se atropelam.
+    const loop = async () => {
+      await refresh();
+      if (alive) t = setTimeout(loop, config.authMode === "password" ? 30000 : POLL_MS);
     };
+    loop();
+    const focus = () => { if (!document.hidden) refresh(); };
     document.addEventListener("visibilitychange", focus);
     window.addEventListener("focus", focus);
     return () => {
-      clearInterval(t);
+      alive = false;
+      clearTimeout(t);
       document.removeEventListener("visibilitychange", focus);
       window.removeEventListener("focus", focus);
     };
-  }, [token, refresh, config?.authMode]);
+  }, [token, config, refresh]);
+  // Com login por senha, o Supabase avisa as mudanças em tempo real.
   useEffect(() => {
-    if (!token || !config) return;
-    if (config.demo) {
-      setConnection("Demonstração local");
-      return;
-    }
-    if (config.authMode !== "password") {
-      setConnection("Atualização automática");
-      return;
-    }
-    if (!client) return;
-    let stale = false,
-      timer: ReturnType<typeof setTimeout> | undefined;
+    if (!token || !config || config.demo || config.authMode !== "password" || !client) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const changed = () => {
-      stale = true;
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        stale = false;
-        refresh();
-      }, 100);
+      timer = setTimeout(refresh, 100);
     };
     const channel = client.channel("central:" + config.restaurantId);
-    for (const table of [
-      "cw_instances",
-      "cw_conversations",
-      "cw_messages",
-      "cw_handoffs",
-    ])
-      channel.on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table,
-          filter: "restaurant_id=eq." + config.restaurantId,
-        },
-        changed,
-      );
-    channel.subscribe((status) => {
-      if (status === "SUBSCRIBED") {
-        setConnection("Ao vivo");
-        refresh().then(() => {
-          if (stale) refresh();
-        });
-      } else if (["CLOSED", "CHANNEL_ERROR", "TIMED_OUT"].includes(status)) {
-        setConnection("Conexão degradada · consulta a cada 30s");
-      }
-    });
+    for (const table of ["cw_instances", "cw_conversations", "cw_messages", "cw_handoffs"])
+      channel.on("postgres_changes", { event: "*", schema: "public", table, filter: "restaurant_id=eq." + config.restaurantId }, changed);
+    channel.subscribe((status) => { if (status === "SUBSCRIBED") refresh(); });
     return () => {
       clearTimeout(timer);
       client.removeChannel(channel);
     };
   }, [client, config, token, refresh]);
+
+  // ─── Rolagem da conversa ───────────────────────────────────────────────────
+  // Acompanha as mensagens novas só se a pessoa já estava no fim.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    if (anchor.current !== null) {
+      el.scrollTop = el.scrollHeight - anchor.current;
+      anchor.current = null;
+    } else if (atBottom.current) el.scrollTop = el.scrollHeight;
+  }, [messages]);
   useEffect(() => {
-    scroll.current?.scrollTo({ top: scroll.current.scrollHeight });
-  }, [selected?.id, messages.length]);
+    const el = scroller.current;
+    if (!el) return;
+    const follow = new ResizeObserver(() => { if (atBottom.current) el.scrollTop = el.scrollHeight; });
+    follow.observe(el);
+    if (el.firstElementChild) follow.observe(el.firstElementChild);
+    return () => follow.disconnect();
+  }, [selected?.id]);
+
   useEffect(() => {
-    if (settings && me?.role === "admin") {
-      api("/operations")
-        .then(setOperations)
-        .catch((e) => setError(e.message));
-      api("/team/access")
-        .then(setAccess)
-        .catch((e) => setError(e.message));
-    }
-  }, [settings, me?.role, api]);
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(""), 3500);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  // ─── Ações ─────────────────────────────────────────────────────────────────
+  const leave = useCallback(() => {
+    selectedId.current = null;
+    setSelected(null);
+    setMessages([]);
+  }, []);
+  // No celular, o botão "voltar" do aparelho fecha a conversa, não a central.
+  useEffect(() => {
+    window.addEventListener("popstate", leave);
+    return () => window.removeEventListener("popstate", leave);
+  }, [leave]);
+  function goBack() {
+    if (window.history.state?.conversa) window.history.back();
+    else leave();
+  }
   async function choose(c: Conversation) {
+    if (selectedId.current === c.id) return;
+    if (!window.history.state?.conversa) window.history.pushState({ conversa: true }, "");
     selectedId.current = c.id;
+    atBottom.current = true;
+    anchor.current = null;
     setSelected(c);
     setMessages([]);
+    setOlder(false);
     setError("");
-    setTransfer("");
     try {
       await loadMessages(c.id);
     } catch (e) {
       setError((e as Error).message);
     }
   }
-  async function command(action: string, body: unknown = {}) {
-    if (!selected) return;
-    const id = selected.id;
-    const signature = JSON.stringify({ id, action, body });
-    if (!keys.current.has(signature))
-      keys.current.set(signature, crypto.randomUUID());
+  async function command(c: Conversation, action: string, body: unknown = {}, done = "") {
+    const signature = JSON.stringify({ id: c.id, action, body });
+    if (!keys.current.has(signature)) keys.current.set(signature, crypto.randomUUID());
     setBusy(action);
     setError("");
     try {
-      await api("/conversations/" + id + "/" + action, {
+      await api("/conversations/" + c.id + "/" + action, {
         method: "POST",
         headers: { "Idempotency-Key": keys.current.get(signature)! },
         body: JSON.stringify(body),
       });
       keys.current.delete(signature);
-      if (action === "messages") setDrafts((old) => ({ ...old, [id]: "" }));
-      setNotice(
-        action === "messages"
-          ? "Mensagem enfileirada. Acompanhe o status no histórico."
-          : "Atendimento atualizado.",
-      );
-      await refresh();
+      if (done) setNotice(done);
+      return true;
     } catch (e) {
       setError((e as Error).message);
-      await refresh();
+      return false;
     } finally {
+      await refresh();
       setBusy("");
     }
+  }
+  // Escrever já assume a conversa: um passo em vez de dois.
+  async function reply(c: Conversation, own: boolean) {
+    const text = (drafts[c.id] || "").trim();
+    if (!text || busy) return;
+    if (!own && !(await command(c, "claim"))) return;
+    atBottom.current = true;
+    // Só limpa o que foi enviado: a pessoa pode já estar escrevendo a próxima.
+    if (await command(c, "messages", { text }))
+      setDrafts((old) => ((old[c.id] || "").trim() === text ? { ...old, [c.id]: "" } : old));
   }
   async function toggleAI(i: Instance) {
     setBusy("ai");
@@ -654,6 +465,7 @@ function App() {
         headers: { "Idempotency-Key": crypto.randomUUID() },
         body: JSON.stringify({ enabled: !i.ai_enabled }),
       });
+      metaAt.current = 0;
       await refresh();
     } catch (e) {
       setError((e as Error).message);
@@ -661,832 +473,424 @@ function App() {
       setBusy("");
     }
   }
-  async function login(event: React.FormEvent) {
-    event.preventDefault();
-    if (!client) return;
-    setLoginBusy(true);
-    setError("");
-    try {
-      if (recovery) {
-        const { error } = await client.auth.updateUser({ password });
-        if (error) throw error;
-        setRecovery(false);
-        setNotice("Senha atualizada.");
-      } else if (reset) {
-        const { error } = await client.auth.resetPasswordForEmail(email, {
-          redirectTo: window.location.origin,
-        });
-        if (error) throw error;
-        setNotice(
-          "Se o e-mail estiver cadastrado, você receberá as instruções.",
-        );
-      } else {
-        const { data, error } = await client.auth.signInWithPassword({
-          email,
-          password,
-        });
-        if (error) throw error;
-        setToken(data.session?.access_token || "");
-      }
-    } catch {
-      setError(
-        "Não foi possível concluir. Confira os dados e a configuração do Supabase.",
-      );
-    } finally {
-      setLoginBusy(false);
-    }
+  function toggleSection(id: string) {
+    const next = closedUp.includes(id) ? closedUp.filter((x) => x !== id) : [...closedUp, id];
+    remember("central.fechadas", next.join(","));
+    setClosedUp(next);
   }
-  if (!config)
+
+  // ─── Telas ─────────────────────────────────────────────────────────────────
+  if (!config || (!token && open))
     return (
       <div className="loading">
-        Carregando a central…{error && <p role="alert">{error}</p>}
+        <Logo size={56} />
+        {error ? <p role="alert">{error}</p> : <p>Abrindo a central…</p>}
       </div>
     );
-  if (!token && config.authMode === "open") return <div className="loading">Abrindo a central…{error && <p role="alert">{error}</p>}</div>;
   if (!token && config.authMode !== "password")
-    return (
-      <main className="internal-entry">
-        <section className="internal-card">
-          <div className="brand-mark">
-            C<span>•</span>
-          </div>
-          <span className="eyebrow">CENTRAL CHAPELÃO · USO INTERNO</span>
-          <h1>
-            Bom atendimento
-            <br />
-            começa com a equipe.
-          </h1>
-          <p>
-            Escolha seu nome para identificar os atendimentos que você assumir.
-            Este navegador lembrará a escolha.
-          </p>
-          <form onSubmit={enterInternal}>
-            <label>
-              Quem está atendendo?
-              <select
-                required
-                aria-label="Seu nome"
-                value={operator}
-                onChange={(e) => setOperator(e.target.value)}
-              >
-                <option value="">Selecione seu nome</option>
-                {internalMembers.map((m) => (
-                  <option key={m.user_id} value={m.user_id}>
-                    {m.display_name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              className="primary"
-              disabled={loginBusy || internalLoading || !operator}
-            >
-              {internalLoading
-                ? "Conferindo acesso da empresa…"
-                : loginBusy
-                  ? "Abrindo…"
-                  : "Abrir central"}
-              <Icon name="arrow" />
-            </button>
-          </form>
-          {!internalLoading && !internalMembers.length && !error && (
-            <div className="notice">
-              A equipe ainda precisa ser cadastrada na configuração da central.
-            </div>
-          )}
-          {error && (
-            <div className="error" role="alert">
-              {error}
-            </div>
-          )}
-          <small>
-            Acesso salvo neste aparelho · Sem e-mail e senha
-          </small>
-          {config.demo && (
-            <p className="demo-caption">
-              Demonstração com dados fictícios. Nenhum WhatsApp real conectado.
-            </p>
-          )}
-        </section>
-      </main>
-    );
+    return <ChoosePerson members={internalMembers} loading={internalLoading} error={error} onError={setError} onEnter={() => setToken("internal-session")} />;
   if (!token || recovery)
+    return <Login client={client} recovery={recovery} onToken={setToken} onRecovered={() => { setRecovery(false); setNotice("Senha atualizada."); }} />;
+
+  const admin = me?.role === "admin";
+  const disconnected = instances.filter((i) => i.connection_state !== "open");
+  const waiting = sections.waiting_human?.items || [];
+  const nextUp = [...waiting].sort((a, b) => (a.waiting_since || a.created_at).localeCompare(b.waiting_since || b.created_at))[0];
+  const found = SECTIONS.reduce((n, s) => n + (sections[s.id]?.items.length || 0), 0);
+  const ready = !!sections.waiting_human;
+
+  const activeInstance = instances.find((i) => i.id === selected?.instance_id);
+  const own = selected?.state === "human" && selected.assignee_id === me?.id;
+  const canWrite = !!selected && (own || ["ai", "waiting_human"].includes(selected.state));
+  const responsible = team.find((m) => m.user_id === selected?.assignee_id)?.display_name || "Outra pessoa";
+  const draft = selected ? drafts[selected.id] || "" : "";
+  const why = selected && ["waiting_human", "human"].includes(selected.state) ? reason(selected) : "";
+
+  function row(c: Conversation) {
+    const since = c.state === "waiting_human" ? c.waiting_since : null;
+    const needsReply = c.state === "human" && c.last_direction === "in";
+    const showNumber = instances.length > 1 && !/principal/i.test(c.label || "");
     return (
-      <main className="login">
-        <div className="login-art">
-          <div className="brand-mark">
-            C<span>•</span>
-          </div>
-          <p className="eyebrow">RESTAURANTE CHAPELÃO</p>
-          <h1>
-            Uma equipe.
-            <br />
-            Cada conversa
-            <br />
-            no seu lugar.
-          </h1>
-          <p>
-            Os dois WhatsApps, um atendimento próximo.
-            <br />A IA ajuda. A sua equipe assume quando precisa.
-          </p>
-          <div className="login-note">
-            <Icon name="chat" /> Central de atendimento
-          </div>
-        </div>
-        <form className="login-form" onSubmit={login}>
-          <span className="eyebrow">BEM-VINDA À CENTRAL</span>
-          <h2>
-            {recovery
-              ? "Crie sua nova senha"
-              : reset
-                ? "Recuperar acesso"
-                : "Bom atendimento começa aqui."}
-          </h2>
-          <p>Entre com a sua conta da equipe Chapelão.</p>
-          {!recovery && (
-            <label>
-              E-mail
-              <input
-                type="email"
-                required
-                autoComplete="username"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="seu@email.com"
-              />
-            </label>
-          )}
-          {(!reset || recovery) && (
-            <label>
-              Senha
-              <input
-                type="password"
-                required
-                minLength={8}
-                autoComplete={recovery ? "new-password" : "current-password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Sua senha"
-              />
-            </label>
-          )}
-          <button className="primary" disabled={loginBusy}>
-            {loginBusy
-              ? "Aguarde…"
-              : recovery
-                ? "Salvar senha"
-                : reset
-                  ? "Enviar instruções"
-                  : "Entrar na central"}
-            <Icon name="arrow" />
-          </button>
-          {!recovery && (
-            <button
-              className="link"
-              type="button"
-              onClick={() => {
-                setReset(!reset);
-                setError("");
-              }}
-            >
-              {reset ? "Voltar para o login" : "Esqueci minha senha"}
-            </button>
-          )}
-          {config.demo && (
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => setToken("demo")}
-            >
-              Abrir demonstração com dados fictícios
-            </button>
-          )}
-          {error && (
-            <div className="error" role="alert">
-              {error}
-            </div>
-          )}
-          {notice && (
-            <div role="status" className="notice">
-              {notice}
-            </div>
-          )}
-          <small>Contas individuais · Acesso exclusivo da equipe</small>
-        </form>
-      </main>
-    );
-  const activeInstance = instances.find((i) => i.id === selected?.instance_id),
-    own = selected?.state === "human" && selected.assignee_id === me?.id,
-    secondaryId = instances.find((i) => i.label.includes("secundário"))?.id;
-  const responsible = team.find(
-    (m) => m.user_id === selected?.assignee_id,
-  )?.display_name;
-  return (
-    <div className="app-shell">
-      {config.demo && (
-        <div className="demo-banner">
-          Demonstração local · dados fictícios · nenhum envio para WhatsApps
-          reais
-        </div>
-      )}
-      <header className="topbar">
-        <a className="brand" href="/" aria-label="Chapelão Central">
-          <span className="brand-logo">
-            C<span>•</span>
+      <button key={c.id} className={"row" + (selected?.id === c.id ? " selected" : "")} onClick={() => choose(c)}>
+        <Avatar c={c} />
+        <span className="row-main">
+          <span className="row-line">
+            <strong>{displayName(c)}</strong>
+            <time>{when(c.last_at || c.created_at)}</time>
           </span>
-          <span>
-            chapelão<small>CENTRAL DE ATENDIMENTO</small>
-          </span>
-        </a>
-        <div className="connections">
-          {instances.map((i) => (
-            <span className="connection" key={i.id}>
-              <i
-                className={i.connection_state === "open" ? "dot" : "dot off"}
-              />
-              {i.label.replace("WhatsApp ", "")}
-              <small>
-                {i.connection_state === "open" ? "Conectado" : "Desconectado"}
-              </small>
+          <span className="row-line">
+            <span className={"row-preview" + (needsReply ? " strong" : "")}>
+              {c.last_direction === "out" && <Icon name="check" size={13} />}
+              {preview(c)}
             </span>
-          ))}
-        </div>
-        <button
-          className="queue-badge"
-          onClick={() => {
-            if (tab !== "waiting_human") {
-              setTab("waiting_human");
-              setList([]);
-            }
-          }}
-          title="Ver quem precisa de ajuda"
-        >
-          <Icon name="clock" size={18} />
-          <strong>{pending}</strong> aguardando
-        </button>
-        <div className="top-actions">
+            {needsReply && <span className="badge">Responder</span>}
+          </span>
+          {(since || showNumber) && (
+            <span className="row-tags">
+              {since && (
+                <span className={"wait" + (minutesSince(since) >= LATE_MINUTES ? " late" : "")}>
+                  <Icon name="clock" size={13} />
+                  {elapsed(since)}
+                </span>
+              )}
+              {since && reason(c) && <span className="row-reason">{reason(c)}</span>}
+              {showNumber && <span className="number">{numberName(c.label)}</span>}
+            </span>
+          )}
+        </span>
+      </button>
+    );
+  }
+
+  return (
+    <div className={"shell" + (selected ? " chatting" : "")}>
+      <aside className="inbox">
+        <header className="inbox-head">
+          <Logo />
+          <h1>Chapelão</h1>
           <button
-            className={sound ? "sound enabled" : "sound"}
-            onClick={async () => {
-              try {
-                if (sound) {
-                  setSound(false);
-                  return;
-                }
-                audio.current ??= new AudioContext();
-                await tone();
-                setSound(true);
-              } catch {
-                setSound(false);
-                setError(
-                  "O navegador bloqueou o som. Clique para tentar novamente.",
-                );
-              }
+            data-som
+            className={"sound" + (sound ? " on" : "")}
+            aria-pressed={sound}
+            onClick={() => {
+              if (!sound) return turnSoundOn();
+              setSound(false);
+              remember("central.som", "0");
             }}
           >
-            <Icon name="sound" size={17} />
-            {sound ? "Som ativado" : "Ativar som"}
+            <Icon name={sound ? "bell" : "mute"} size={18} />
+            {sound ? "Som ligado" : "Ligar som"}
           </button>
-          {me?.role === "admin" && (
-            <button
-              className="icon-button"
-              onClick={() => setSettings(!settings)}
-              title="Operação e instâncias"
-              aria-label="Operação e instâncias"
-            >
+          {admin && (
+            <button className="icon-button" onClick={() => setSettings(true)} title="Ajustes" aria-label="Ajustes">
               <Icon name="settings" />
             </button>
           )}
-          <span className="divider" />
-          <span className="avatar small">{initials(me?.name || "Equipe")}</span>
-          <span className="user-name">
-            {me?.name || "Carregando"}
-            <small>
-              {config.authMode === "open" ? "Acesso da equipe" : me?.role === "admin" ? "Administradora" : "Atendente"}
-            </small>
-          </span>
-          {config.authMode !== "open" && (
-          <button
-            className="icon-button"
-            title={config.authMode !== "password" ? "Trocar pessoa" : "Sair"}
-            aria-label={config.authMode !== "password" ? "Trocar pessoa" : "Sair"}
-            onClick={logout}
-          >
-            <Icon name="logout" />
-          </button>
+          {!open && (
+            <button className="icon-button" onClick={logout} title={config.authMode === "password" ? "Sair" : "Trocar pessoa"} aria-label={config.authMode === "password" ? "Sair" : "Trocar pessoa"}>
+              <Icon name="logout" />
+            </button>
           )}
-        </div>
-      </header>
-      {(error || syncError) && (
-        <div className="global-error" role="alert">
-          {error || syncError}
-          <button onClick={() => { setError(""); setSyncError(""); }} aria-label="Fechar aviso">
-            ×
-          </button>
-        </div>
-      )}
-      {notice && (
-        <div className="global-notice" role="status">
-          {notice}
-          <button onClick={() => setNotice("")} aria-label="Fechar confirmação">
-            ×
-          </button>
-        </div>
-      )}
-      {settings && (
-        <section className="settings-panel">
-          <h2>Operação da central</h2>
-          <div className="instance-settings">
-            {instances.map((i) => (
-              <div key={i.id}>
-                <strong>{i.label}</strong>
-                <span>IA {i.ai_enabled ? "habilitada" : "pausada"}</span>
-                <button
-                  className="secondary"
-                  disabled={!!busy}
-                  onClick={() => toggleAI(i)}
-                >
-                  {i.ai_enabled ? "Pausar IA" : "Habilitar IA"}
-                </button>
-              </div>
-            ))}
-          </div>
-          <p>
-            Habilitar a IA não retira atendimentos da fila. Cada conversa
-            precisa de retomada explícita.
-          </p>
-          <div className="team-access">
-            <h3>Acesso da equipe</h3>
-            {access.map((m) => (
-              <div key={m.user_id}>
-                <span>
-                  {m.display_name} · {m.active ? "Ativo" : "Desativado"}
-                </span>
-                <button
-                  className="secondary"
-                  disabled={!!busy || m.user_id === me?.id}
-                  onClick={async () => {
-                    setBusy("member");
-                    try {
-                      await api("/team/" + m.user_id + "/access", {
-                        method: "POST",
-                        headers: { "Idempotency-Key": crypto.randomUUID() },
-                        body: JSON.stringify({ active: !m.active }),
-                      });
-                      setAccess(await api("/team/access"));
-                      await refresh();
-                    } catch (e) {
-                      setError((e as Error).message);
-                    } finally {
-                      setBusy("");
-                    }
-                  }}
-                >
-                  {m.active ? "Desativar acesso" : "Reativar acesso"}
-                </button>
-              </div>
-            ))}
-          </div>
-          <div className="operations">
-            {operations?.jobs.map((j) => (
-              <span key={j.type + j.status}>
-                {j.type} · {j.status}: <strong>{j.count}</strong>
-              </span>
-            ))}
-            {operations?.messages.map((m) => (
-              <span key={m.status}>
-                {statuses[m.status]}: <strong>{m.count}</strong>
-              </span>
-            ))}
-          </div>
-        </section>
-      )}
-      <main className={"inbox " + (selected ? "has-selected" : "")}>
-        <aside className="queue">
-          <div className="tabs">
-            {[
-              ["waiting_human", "Precisa de ajuda", "bell"],
-              [
-                "mine",
-                config.authMode === "open" ? "Em atendimento" : "Comigo",
-                "user",
-              ],
-              ["ai", "Com a IA", "robot"],
-              ["closed", "Encerradas", "check"],
-            ].map(([id, label, icon]) => (
-              <button
-                key={id}
-                className={tab === id ? "tab active" : "tab"}
-                onClick={() => {
-                  setTab(id);
-                  setList([]);
-                }}
-              >
-                <Icon name={icon} size={16} />
-                {label}
-                {id === "waiting_human" && <b>{pending}</b>}
-              </button>
-            ))}
-          </div>
-          <div className="queue-filters">
-            <label className="search">
-              <Icon name="search" size={17} />
-              <input
-                aria-label="Buscar cliente ou telefone"
-                placeholder="Buscar cliente ou telefone"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </label>
-            <select
-              className="number-select"
-              aria-label="Filtrar WhatsApp"
-              value={instance}
-              onChange={(e) => setInstance(e.target.value)}
-            >
-              <option value="">Todos</option>
+        </header>
+        <div className="find">
+          <label className="search">
+            <Icon name="search" size={18} />
+            <input type="search" aria-label="Buscar por nome ou telefone" placeholder="Buscar por nome ou telefone" value={search} onChange={(e) => { pages.current = {}; setSearch(e.target.value); }} />
+          </label>
+          {instances.length > 1 && (
+            <select aria-label="Número de WhatsApp" value={instance} onChange={(e) => { pages.current = {}; setInstance(e.target.value); }}>
+              <option value="">Todos os números</option>
               {instances.map((i) => (
-                <option value={i.id} key={i.id}>
-                  {i.label.replace("WhatsApp ", "")}
-                </option>
+                <option value={i.id} key={i.id}>{numberName(i.label)}</option>
               ))}
             </select>
-          </div>
-          <div className="conversation-list">
-            {list.length === 0 && (
-              <div className="empty-list">
-                <Icon name="check" size={28} />
-                <strong>
-                  {query
-                    ? "Nenhuma conversa encontrada"
-                    : "Tudo em dia por aqui"}
-                </strong>
-                <p>
-                  {query
-                    ? "Tente outro nome ou telefone."
-                    : "As conversas desta fila aparecerão aqui."}
-                </p>
-              </div>
-            )}
-            {list.map((c) => (
-              <button
-                key={c.id}
-                className={
-                  "conversation-row " +
-                  (selected?.id === c.id ? "selected" : "")
-                }
-                onClick={() => choose(c)}
-              >
-                <span className="avatar">
-                  {initials(displayName(c).replace("+", "")) || "C"}
-                </span>
-                <span className="row-main">
-                  <span className="row-line">
-                    <strong>{displayName(c)}</strong>
-                    <time>{when(c.last_at || c.created_at)}</time>
-                  </span>
-                  <span className="row-line">
-                    <span className="row-preview">{preview(c)}</span>
-                    <span
-                      className={
-                        "number-chip " +
-                        (c.instance_id === secondaryId ? "secondary-number" : "")
-                      }
-                    >
-                      {c.label?.replace("WhatsApp ", "")}
-                    </span>
-                  </span>
-                </span>
-              </button>
-            ))}
-            {hasMore && (
-              <button
-                className="load-more"
-                onClick={async () => {
-                  try {
-                    const r = await api(
-                      "/conversations" + params() + "&after=" + list.at(-1)!.id,
-                    );
-                    setList((old) => [
-                      ...old,
-                      ...r.items.filter(
-                        (n: Conversation) => !old.some((c) => c.id === n.id),
-                      ),
-                    ]);
-                    setHasMore(r.hasMore);
-                  } catch (e) {
-                    setError((e as Error).message);
-                  }
-                }}
-              >
-                Carregar mais conversas
-              </button>
-            )}
-          </div>
-          <footer className="queue-footer">
-            <i className="dot" />
-            {connection}
-          </footer>
-        </aside>
-        {selected ? (
-          <section className="chat">
-            <header className="chat-heading">
-              <button
-                className="back-button"
-                onClick={() => {
-                  selectedId.current = null;
-                  setSelected(null);
-                }}
-              >
-                ← Voltar
-              </button>
-              <span className="avatar">
-                {initials(displayName(selected).replace("+", "")) || "C"}
-              </span>
-              <div className="chat-who">
-                <h2>{displayName(selected)}</h2>
-                <p>
-                  {selected.phone ? "+" + selected.phone : "Sem telefone"}
-                  {" · "}
-                  {activeInstance?.label.replace("WhatsApp ", "")}
-                  {" · "}
-                  <span className={"state-pill " + selected.state}>
-                    {selected.state === "human" && responsible
-                      ? "Com " + responsible
-                      : stateNames[selected.state]}
-                  </span>
-                </p>
-              </div>
+          )}
+        </div>
+        {offline && <p className="strip warn" role="status">Sem conexão. Tentando de novo…</p>}
+        {!offline && disconnected.length > 0 && (
+          <p className="strip bad" role="alert">
+            <Icon name="alert" size={18} />
+            <span><b>{disconnected.map((i) => numberName(i.label)).join(" e ")}</b> sem conexão com o WhatsApp</span>
+          </p>
+        )}
+        <div className="list">
+          {query && ready && !found && (
+            <div className="nothing">
+              <strong>Ninguém encontrado</strong>
+              <p>Tente outro nome ou só o final do telefone.</p>
+            </div>
+          )}
+          {ready && SECTIONS.map(({ id, title }) => {
+            const section = sections[id];
+            const waitingAll = id === "waiting_human" && !instance && !query;
+            const count = waitingAll ? pending : section?.items.length || 0;
+            const shown = visible(id);
+            if (query && !count) return null;
+            const heading = (
+              <>
+                <i />
+                {title}
+                {section && <b>{count}{section.hasMore && !waitingAll ? "+" : ""}</b>}
+              </>
+            );
+            return (
+              <section key={id} className={"group " + id} aria-label={title}>
+                <h2>
+                  {id === "waiting_human" || query ? (
+                    <span className="group-title">{heading}</span>
+                  ) : (
+                    <button className="group-title" aria-expanded={shown} onClick={() => toggleSection(id)}>
+                      {heading}
+                      <Icon name="down" size={16} />
+                    </button>
+                  )}
+                </h2>
+                {shown && section?.items.map(row)}
+                {shown && section && !section.items.length && (
+                  <p className="group-empty">
+                    {id === "waiting_human" ? "Ninguém esperando. Tudo em dia!" : "Nenhuma conversa aqui."}
+                  </p>
+                )}
+                {shown && section?.hasMore && (
+                  <button className="more" onClick={() => { pages.current[id] = (pages.current[id] || 1) + 1; refresh(); }}>
+                    Ver mais
+                  </button>
+                )}
+              </section>
+            );
+          })}
+        </div>
+        {config.demo && <p className="demo">Demonstração com clientes fictícios. Nada é enviado.</p>}
+      </aside>
+
+      {selected ? (
+        <main className="chat" key={selected.id}>
+          <header className="chat-head">
+            <button className="icon-button back" onClick={goBack} aria-label="Voltar para a lista">
+              <Icon name="back" size={24} />
+            </button>
+            <Avatar c={selected} />
+            <div className="chat-who">
+              <h2>{displayName(selected)}</h2>
+              <p>
+                {phone(selected.phone)}
+                {instances.length > 1 && activeInstance && <> · {numberName(activeInstance.label)}</>}
+              </p>
+            </div>
+            {selected.state !== "closed" && (
               <div className="chat-actions">
                 {["ai", "waiting_human"].includes(selected.state) && (
                   <button
-                    className="primary"
+                    className="button primary"
                     disabled={!!busy}
-                    onClick={() => command("claim")}
+                    onClick={async () => {
+                      if (await command(selected, "claim", {}, "Conversa com você. A IA não responde mais.")) composer.current?.focus();
+                    }}
                   >
-                    <Icon name="user" size={16} />
-                    {busy === "claim" ? "Aguarde…" : "Assumir"}
+                    <Icon name="user" size={18} />
+                    Assumir
+                  </button>
+                )}
+                {own && activeInstance?.ai_enabled && (
+                  <button className="button ai" disabled={!!busy} title="A IA volta a responder na próxima mensagem do cliente" onClick={() => command(selected, "resume-ai", {}, "A IA responde a partir da próxima mensagem.")}>
+                    <Icon name="robot" size={18} />
+                    Devolver à IA
                   </button>
                 )}
                 {own && (
-                  <>
-                    <button
-                      className="secondary"
-                      disabled={!!busy || !activeInstance?.ai_enabled}
-                      onClick={() => command("resume-ai")}
-                      title="A IA volta a responder na próxima mensagem do cliente"
-                    >
-                      <Icon name="robot" size={16} />
-                      Devolver à IA
-                    </button>
-                    <button
-                      className="secondary"
-                      disabled={!!busy}
-                      onClick={() => command("release")}
-                      title="Volta para a aba Precisa de ajuda"
-                    >
-                      Devolver à fila
-                    </button>
-                  </>
+                  <button className="button" disabled={!!busy} title="Volta para a lista Esperando você" onClick={() => command(selected, "release", {}, "Conversa de volta na espera.")}>
+                    <Icon name="pause" size={18} />
+                    Pôr na espera
+                  </button>
                 )}
-                {(own || me?.role === "admin") &&
-                  selected.state !== "closed" && (
-                    <button
-                      className="secondary"
-                      disabled={!!busy}
-                      onClick={() => command("close")}
-                    >
-                      <Icon name="check" size={16} />
-                      Encerrar
-                    </button>
-                  )}
-                {selected.state === "human" &&
-                  me?.role === "admin" &&
-                  team.length > 1 && (
-                    <select
-                      className="transfer"
-                      aria-label="Transferir responsável"
-                      value=""
-                      disabled={!!busy}
-                      onChange={(e) =>
-                        e.target.value &&
-                        command("transfer", { userId: e.target.value })
-                      }
-                    >
-                      <option value="">Transferir…</option>
-                      {team
-                        .filter((t) => t.user_id !== selected.assignee_id)
-                        .map((t) => (
-                          <option key={t.user_id} value={t.user_id}>
-                            {t.display_name}
-                          </option>
-                        ))}
-                    </select>
-                  )}
+                {selected.state === "human" && admin && !open && team.length > 1 && (
+                  <select aria-label="Transferir para" value="" disabled={!!busy} onChange={(e) => e.target.value && command(selected, "transfer", { userId: e.target.value }, "Conversa transferida.")}>
+                    <option value="">Transferir…</option>
+                    {team.filter((t) => t.user_id !== selected.assignee_id).map((t) => (
+                      <option key={t.user_id} value={t.user_id}>{t.display_name}</option>
+                    ))}
+                  </select>
+                )}
+                {(own || admin) && (
+                  <button
+                    className="button"
+                    disabled={!!busy}
+                    onClick={() =>
+                      setQuestion({
+                        title: "Encerrar a conversa?",
+                        text: displayName(selected) + " sai da lista. A conversa só volta quando o cliente escrever de novo.",
+                        confirm: "Encerrar",
+                        action: () => command(selected, "close", {}, "Conversa encerrada."),
+                      })
+                    }
+                  >
+                    <Icon name="check" size={18} />
+                    Encerrar
+                  </button>
+                )}
               </div>
-            </header>
-            {selected.state !== "closed" &&
-              (selected.reason_detail || selected.summary) && (
-                <div className="chat-reason">
-                  {selected.waiting_since && (
-                    <span className="chat-reason-time">
-                      <Icon name="clock" size={14} />
-                      {elapsed(selected.waiting_since)}
-                    </span>
-                  )}
-                  <span>
-                    <strong>{selected.reason_detail}</strong>
-                    {selected.summary &&
-                      selected.summary !== selected.reason_detail && (
-                        <> {selected.summary}</>
-                      )}
-                  </span>
-                </div>
+            )}
+          </header>
+          {why && (
+            <div className="why">
+              <Icon name="alert" size={20} />
+              <p>
+                <strong>{why}</strong>
+                {reasonDetail(selected) && <span>{reasonDetail(selected)}</span>}
+              </p>
+              {selected.state === "waiting_human" && selected.waiting_since && (
+                <time>{minutesSince(selected.waiting_since) ? "há " : ""}{elapsed(selected.waiting_since)}</time>
               )}
-            <div className="messages" ref={scroll}>
+            </div>
+          )}
+          <div
+            className="messages"
+            ref={scroller}
+            tabIndex={0}
+            role="log"
+            aria-label="Mensagens"
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+            }}
+          >
+            <div className="thread">
               {older && (
-                <button
-                  className="load-more"
-                  onClick={() =>
-                    loadMessages(selected.id, messages[0]?.id).catch((e) =>
-                      setError(e.message),
-                    )
-                  }
-                >
-                  Carregar mensagens anteriores
+                <button className="more" onClick={() => loadMessages(selected.id, messages[0]?.id).catch((e) => setError(e.message))}>
+                  Ver mensagens anteriores
                 </button>
               )}
-              {messages.map((m) => (
-                <article
-                  key={m.id}
-                  className={
-                    "message " +
-                    (m.direction === "out" ? "outgoing" : "incoming") +
-                    (m.author === "ai" ? " from-ai" : "")
-                  }
-                >
-                  {m.direction === "out" && (
-                    <div className="message-author">
-                      {m.author === "human"
-                        ? team.find((t) => t.user_id === m.author_id)
-                            ?.display_name || "Equipe"
-                        : m.author === "ai"
-                          ? "IA"
-                          : m.author === "external"
-                            ? "Equipe · pelo celular"
-                            : "Sistema"}
-                    </div>
-                  )}
-                  <p>{m.text}</p>
-                  {m.kind !== "text" && (
-                    <Media message={m} token={token} onError={setError} />
-                  )}
-                  <footer>
-                    <time>{hour(m.provider_at || m.created_at)}</time>
-                    {m.direction === "out" && (
-                      <span className={"delivery " + m.status}>
-                        {statuses[m.status]}
-                      </span>
-                    )}
-                  </footer>
-                  {m.status === "unknown" && me?.role === "admin" && (
-                    <button
-                      className="link"
-                      onClick={() => {
-                        const note = window.prompt(
-                          "Descreva a conferência do envio no WhatsApp (mínimo 8 caracteres):",
-                        );
-                        if (note)
-                          command("resolve-message", {
-                            messageId: m.id,
-                            note,
-                          });
-                      }}
-                    >
-                      Registrar conferência
-                    </button>
-                  )}
-                </article>
-              ))}
+              {messages.map((m, i) => {
+                const at = m.provider_at || m.created_at;
+                const before = messages[i - 1];
+                const newDay = !before || day(before.provider_at || before.created_at) !== day(at);
+                const author =
+                  m.author === "ai" ? "IA"
+                  : m.author === "external" ? "Equipe, pelo celular"
+                  : m.author === "system" ? "Sistema"
+                  : open ? "Equipe"
+                  : team.find((t) => t.user_id === m.author_id)?.display_name || "Equipe";
+                const sameAuthor = !newDay && before?.author === m.author && before?.author_id === m.author_id;
+                const text = caption(m.kind, m.text);
+                return (
+                  <Fragment key={m.id}>
+                    {newDay && <div className="day">{day(at)}</div>}
+                    <article className={"bubble " + (m.direction === "out" ? "out " + m.author : "in") + (sameAuthor ? " follow" : "")}>
+                      {m.direction === "out" && !sameAuthor && (
+                        <div className="by">
+                          {m.author === "ai" && <Icon name="robot" size={14} />}
+                          {author}
+                        </div>
+                      )}
+                      {m.kind !== "text" && <Media message={m} token={token} />}
+                      {text && <RichText text={text} />}
+                      <footer>
+                        <time>{hour(at)}</time>
+                        {m.direction === "out" && <Ticks status={m.status} />}
+                      </footer>
+                      {m.status === "unknown" && admin && (
+                        <button
+                          className="link"
+                          onClick={() =>
+                            setQuestion({
+                              title: "Conferir envio",
+                              text: "Não deu para saber se esta mensagem chegou. Olhe a conversa no celular da loja antes de mandar de novo. Depois de registrar, ela fica marcada como não enviada e a conversa é liberada.",
+                              confirm: "Registrar",
+                              note: "",
+                              action: (note) => command(selected, "resolve-message", { messageId: m.id, note }, "Conferência registrada."),
+                            })
+                          }
+                        >
+                          Já conferi no celular
+                        </button>
+                      )}
+                    </article>
+                  </Fragment>
+                );
+              })}
             </div>
-            <div className="composer">
-              {own ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    command("messages", { text: drafts[selected.id] || "" });
+          </div>
+          <footer className="composer">
+            {canWrite ? (
+              <form onSubmit={(e) => { e.preventDefault(); reply(selected, own); }}>
+                {!own && (
+                  <p className="composer-hint">
+                    {selected.state === "ai"
+                      ? "A IA está respondendo este cliente. Se você enviar, a conversa passa para você."
+                      : "Ao enviar, a conversa passa para você."}
+                  </p>
+                )}
+                <textarea
+                  ref={composer}
+                  aria-label="Sua resposta"
+                  placeholder="Escreva sua resposta"
+                  rows={1}
+                  maxLength={4000}
+                  value={draft}
+                  onChange={(e) => {
+                    const text = e.target.value;
+                    setDrafts((old) => ({ ...old, [selected.id]: text }));
                   }}
-                >
-                  <textarea
-                    aria-label="Sua resposta"
-                    placeholder={
-                      "Responder pelo " +
-                      (activeInstance?.label || "WhatsApp") +
-                      "… (Enter envia, Shift+Enter quebra linha)"
-                    }
-                    rows={2}
-                    maxLength={4000}
-                    value={drafts[selected.id] || ""}
-                    onChange={(e) =>
-                      setDrafts((old) => ({
-                        ...old,
-                        [selected.id]: e.target.value,
-                      }))
-                    }
-                    onKeyDown={(e) => {
-                      if (
-                        e.key === "Enter" &&
-                        !e.shiftKey &&
-                        !e.nativeEvent.isComposing
-                      ) {
-                        e.preventDefault();
-                        if (!busy && (drafts[selected.id] || "").trim())
-                          e.currentTarget.form?.requestSubmit();
-                      }
-                    }}
-                  />
-                  <button
-                    className="primary"
-                    aria-label="Enviar"
-                    disabled={!!busy || !(drafts[selected.id] || "").trim()}
-                  >
-                    <Icon name="send" size={18} />
+                  onKeyDown={(e) => {
+                    // No celular o Enter quebra linha, como no WhatsApp.
+                    if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || matchMedia("(pointer: coarse)").matches) return;
+                    e.preventDefault();
+                    reply(selected, own);
+                  }}
+                />
+                <button className="send" disabled={!!busy || !draft.trim()} aria-label={own ? "Enviar" : "Assumir e enviar"} title={own ? "Enviar" : "Assumir e enviar"}>
+                  <Icon name="send" size={22} />
+                </button>
+              </form>
+            ) : selected.state === "closed" ? (
+              <p className="locked">Conversa encerrada. Ela volta para a lista quando o cliente escrever.</p>
+            ) : (
+              <div className="locked">
+                <p>{responsible} está atendendo este cliente.</p>
+                {admin && me && (
+                  <button className="button" disabled={!!busy} onClick={() => command(selected, "transfer", { userId: me.id }, "Conversa com você.")}>
+                    Atender no lugar
                   </button>
-                </form>
-              ) : (
-                <div className="composer-locked">
-                  <Icon name="user" size={17} />
-                  {selected.state === "closed"
-                    ? "Conversa encerrada. Se o cliente escrever de novo, ela volta para a lista."
-                    : selected.state === "human"
-                      ? "Esta conversa está com " + (responsible || "outra pessoa") + "."
-                      : "Clique em Assumir para responder. A IA para de responder este cliente."}
-                </div>
-              )}
-            </div>
-          </section>
-        ) : (
-          <section className="empty-chat">
-            <Icon name="chat" size={36} />
-            <p>Selecione uma conversa para ver as mensagens.</p>
-          </section>
+                )}
+              </div>
+            )}
+          </footer>
+        </main>
+      ) : (
+        <main className="blank">
+          {pending > 0 && nextUp ? (
+            <>
+              <strong className="blank-count">{pending}</strong>
+              <h2>{pending === 1 ? "pessoa esperando você" : "pessoas esperando você"}</h2>
+              <p>{displayName(nextUp)} é quem espera há mais tempo.</p>
+              <button className="button primary big" onClick={() => choose(nextUp)}>
+                Abrir conversa
+                <Icon name="arrow" size={18} />
+              </button>
+            </>
+          ) : ready ? (
+            <>
+              <Logo size={72} />
+              <h2>{pending ? "Escolha uma conversa" : "Ninguém esperando"}</h2>
+              <p>Clique em um cliente ao lado para acompanhar.</p>
+            </>
+          ) : null}
+        </main>
+      )}
+
+      <div className="toasts">
+        {error && (
+          <div className="toast bad" role="alert">
+            {error}
+            <button className="icon-button" onClick={() => setError("")} aria-label="Fechar aviso"><Icon name="close" size={18} /></button>
+          </div>
         )}
-      </main>
+        {notice && <div className="toast" role="status">{notice}</div>}
+      </div>
+      {settings && (
+        <Settings
+          api={api}
+          instances={instances}
+          me={me}
+          busy={!!busy}
+          openAccess={open}
+          onError={setError}
+          onClose={() => setSettings(false)}
+          onToggleAI={(i) =>
+            i.ai_enabled
+              ? setQuestion({
+                  title: "Desligar a IA?",
+                  text: "Todos os clientes que a IA está atendendo no número " + numberName(i.label) + " vão para a espera, e a equipe precisa responder cada um.",
+                  confirm: "Desligar IA",
+                  danger: true,
+                  action: () => toggleAI(i),
+                })
+              : toggleAI(i)
+          }
+        />
+      )}
+      {question && <Confirm question={question} onClose={() => setQuestion(null)} />}
     </div>
-  );
-}
-function Media({
-  message,
-  token,
-  onError,
-}: {
-  message: Message;
-  token: string;
-  onError: (e: string) => void;
-}) {
-  const [url, setUrl] = useState(""),
-    [type, setType] = useState(""),
-    [loading, setLoading] = useState(false);
-  useEffect(
-    () => () => {
-      if (url) URL.revokeObjectURL(url);
-    },
-    [url],
-  );
-  async function load() {
-    setLoading(true);
-    try {
-      const r = await fetch("/api/messages/" + message.id + "/media", {
-        headers: { Authorization: "Bearer " + token },
-      });
-      if (!r.ok) {
-        const b = await readResponse(r);
-        throw new Error(b.error || "Não foi possível recuperar a mídia.");
-      }
-      const blob = await r.blob();
-      setType(blob.type);
-      setUrl(URL.createObjectURL(blob));
-    } catch (e) {
-      onError((e as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }
-  if (!url)
-    return (
-      <button className="media-button" disabled={loading} onClick={load}>
-        {loading ? "Carregando…" : "Abrir anexo privado"}
-      </button>
-    );
-  if (type.startsWith("image/"))
-    return (
-      <img className="attachment" src={url} alt="Imagem enviada pelo cliente" />
-    );
-  if (type.startsWith("audio/")) return <audio controls src={url} />;
-  return (
-    <a className="media-button" href={url} download="anexo">
-      Baixar anexo
-    </a>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);
